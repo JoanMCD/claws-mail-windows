@@ -125,6 +125,12 @@ starten Sie `claws-mail.exe`. Eine vorhandene Claws-Mail-Konfiguration
 (`%APPDATA%\Claws-mail`) wird unverändert verwendet, **sichern Sie sie
 vorher**.
 
+Das Programm ist nicht signiert. Beim ersten Start zeigt Windows SmartScreen
+eventuell „Der Computer wurde durch Windows geschützt“: auf *Weitere
+Informationen → Trotzdem ausführen* klicken. Microsoft Defender prüft die
+neuen Dateien beim ersten Start außerdem oft eine Weile. Wer sichergehen will,
+vergleicht das ZIP mit der Prüfsumme in `SHA256.txt` aus dem Release.
+
 ## Selbst bauen
 
 Dieses Repository ist ein Fork des offiziellen Claws-Mail-Git-Repositorys

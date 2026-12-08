@@ -116,6 +116,12 @@ Ready-to-run builds, when available, are attached to the
 `claws-mail.exe`. An existing Claws Mail configuration (`%APPDATA%\Claws-mail`)
 is used as is, so **back it up first**.
 
+The program is not code-signed. On first start Windows SmartScreen may show
+"Windows protected your PC": click *More info → Run anyway*. Microsoft
+Defender may also take a while to scan the new files on the first start.
+Compare the ZIP with `SHA256.txt` from the release if you want to be sure it
+is unaltered.
+
 ## Building it yourself
 
 This repository is a fork of the official Claws Mail Git repository
