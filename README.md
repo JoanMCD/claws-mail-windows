@@ -148,7 +148,7 @@ contains the same changes as two patch files (`patch -p1`).
 
 - **Claws Mail:** <https://www.claws-mail.org/>. The source is in the official
   Git repository at <https://git.claws-mail.org/>. Bugs in Claws Mail itself
-  belong in the [Claws Mail Bugzilla](https://www.thewildbeast.co.uk/claws-mail/bugzilla/).
+  belong in the [Claws Mail Bugzilla](https://www.claws-mail.org/bugzilla/index.cgi).
 - Many thanks to the **Claws Mail team** and to Hiroyuki Yamamoto (Sylpheed) for
   more than 20 years of a fast, honest mail client.
 - Thanks to the **MSYS2** project, and to the authors of GTK, GLib, GnuTLS,

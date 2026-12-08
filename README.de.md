@@ -161,7 +161,7 @@ Wenn Sie lieber vom offiziellen Archiv ausgehen, finden Sie in
 - **Claws Mail:** <https://www.claws-mail.org/>. Der Quelltext liegt im
   offiziellen Git-Repository unter <https://git.claws-mail.org/>. Fehler in
   Claws Mail selbst gehören in das
-  [Bugzilla von Claws Mail](https://www.thewildbeast.co.uk/claws-mail/bugzilla/).
+  [Bugzilla von Claws Mail](https://www.claws-mail.org/bugzilla/index.cgi).
 - Herzlichen Dank an das **Claws-Mail-Team** und an Hiroyuki Yamamoto
   (Sylpheed) für mehr als 20 Jahre schnellen, ehrlichen Mail-Client.
 - Dank an das **MSYS2**-Projekt und an die Autoren von GTK, GLib, GnuTLS,
