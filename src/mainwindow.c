@@ -3166,7 +3166,10 @@ void main_window_set_menu_sensitive(MainWindow *mainwin)
 	SET_SENSITIVE("Menu/File/SaveAs", M_TARGET_EXIST);
 	SET_SENSITIVE("Menu/File/SavePartAs", M_MSG_DISPLAYED);
 	SET_SENSITIVE("Menu/File/Print", M_TARGET_EXIST);
-	SET_SENSITIVE("Menu/File/Exit", M_UNLOCKED);
+	/* mail retrieval runs in the background and locks the window for its
+	 * whole duration; exiting cancels it cleanly, so allow it then */
+	cm_menu_set_sensitive_full(mainwin->ui_manager, "Menu/File/Exit",
+		(mainwin->lock_count == 0 || inc_is_running()) && !claws_is_starting());
 
 	SET_SENSITIVE("Menu/Edit/Copy", M_MSG_DISPLAYED);
 	SET_SENSITIVE("Menu/Edit/SelectAll", M_TARGET_EXIST);
@@ -3929,7 +3932,7 @@ static gint main_window_close_cb(GtkWidget *widget, GdkEventAny *event,
 
 	hooks_invoke(MAIN_WINDOW_CLOSE, &close_allowed);
 
-	if (close_allowed && mainwin->lock_count == 0)
+	if (close_allowed && (mainwin->lock_count == 0 || inc_is_running()))
 		app_exit_cb(NULL, data);
 
 	return TRUE;

@@ -40,6 +40,10 @@ struct _HeaderView
 	GtkWidget *subject_body_label;
 	GtkWidget *tags_header_label;
 	GtkWidget *tags_body_label;
+	GtkWidget *date_header_label;
+	GtkWidget *date_body_label;
+	GtkWidget *deliv_header_label;
+	GtkWidget *deliv_body_label;
 
 	GtkWidget *image;
 };
@@ -52,5 +56,8 @@ void headerview_clear		(HeaderView	*headerview);
 void headerview_set_visibility	(HeaderView	*headerview,
 				 gboolean	 visibility);
 void headerview_destroy		(HeaderView	*headerview);
+/* copies a selection in one of the header fields to the clipboard */
+gboolean headerview_copy_selection	(HeaderView	*headerview);
+void headerview_unselect		(HeaderView	*headerview);
 void headerview_set_font	(HeaderView 	*headerview);
 #endif /* __HEADERVIEW_H__ */

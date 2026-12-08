@@ -33,11 +33,27 @@
 
 #include "gtkcmctree.h"
 
+#ifdef G_OS_WIN32
+/* TRUE while Windows runs a modal loop for one of our windows (moving or
+ * resizing a window, a native menu).  Pumping GTK events then can swallow
+ * the mouse-button-up of that loop: the pointer stays captured and nothing
+ * can be clicked until Alt-Tab. */
+gboolean gtkut_w32_in_modal_loop(void);
+void gtkut_w32_modal_hook_init(void);
+#define GTK_EVENTS_FLUSH() \
+{ \
+	if (!gtkut_w32_in_modal_loop()) \
+		while (gtk_events_pending()) \
+			gtk_main_iteration(); \
+}
+#else
+#define gtkut_w32_in_modal_loop() FALSE
 #define GTK_EVENTS_FLUSH() \
 { \
 	while (gtk_events_pending()) \
 		gtk_main_iteration(); \
 }
+#endif
 
 #define GTK_WIDGET_PTR(wid)	(*(GtkWidget **)wid)
 

@@ -709,10 +709,6 @@ gint rename_force(const gchar *oldpath, const gchar *newpath)
 		errno = ENOENT;
 		return -1;
 	}
-	if (is_file_exist(newpath)) {
-		if (claws_unlink(newpath) < 0)
-			FILE_OP_ERROR(newpath, "unlink");
-	}
 #endif
 	return g_rename(oldpath, newpath);
 }

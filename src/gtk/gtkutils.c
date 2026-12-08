@@ -2632,3 +2632,94 @@ void gtkut_widget_set_colors(GtkWidget *widget, const GdkRGBA *bg,
 	gtk_css_provider_load_from_data(css, rule->str, -1, NULL);
 	g_string_free(rule, TRUE);
 }
+
+#ifdef G_OS_WIN32
+#include <windows.h>
+
+static HHOOK gtkut_w32_modal_hook = NULL;
+static gint gtkut_w32_modal_depth = 0;
+
+static LRESULT CALLBACK gtkut_w32_modal_hook_proc(int code, WPARAM wp, LPARAM lp)
+{
+	if (code >= 0) {
+		const CWPSTRUCT *cwp = (const CWPSTRUCT *)lp;
+
+		switch (cwp->message) {
+		case WM_ENTERSIZEMOVE:
+		case WM_ENTERMENULOOP:
+			gtkut_w32_modal_depth++;
+			break;
+		case WM_EXITSIZEMOVE:
+		case WM_EXITMENULOOP:
+			if (gtkut_w32_modal_depth > 0)
+				gtkut_w32_modal_depth--;
+			break;
+		}
+	}
+	return CallNextHookEx(gtkut_w32_modal_hook, code, wp, lp);
+}
+
+/* Safety net: a lost mouse-button-up can leave a GTK/GDK pointer grab
+ * (SetCapture) active.  Then every click goes to Claws and is ignored, the
+ * taskbar is unreachable and only Alt-Tab helps.  If we hold the capture
+ * for 2 s while no mouse button is down and no menu/popup has the grab,
+ * release it. */
+static gboolean gtkut_w32_capture_watchdog(gpointer data)
+{
+	static gint stuck = 0;
+	HWND cap = GetCapture();
+	GtkWidget *grab;
+
+	if (cap == NULL ||
+	    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
+	    (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ||
+	    (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
+		stuck = 0;
+		return G_SOURCE_CONTINUE;
+	}
+	grab = gtk_grab_get_current();
+	if (grab != NULL) {
+		GtkWidget *top = gtk_widget_get_toplevel(grab);
+		if (GTK_IS_MENU_SHELL(grab) || GTK_IS_MENU(grab) ||
+		    (GTK_IS_WINDOW(top) &&
+		     gtk_window_get_window_type(GTK_WINDOW(top)) == GTK_WINDOW_POPUP)) {
+			stuck = 0;	/* an open menu/popup legitimately grabs */
+			return G_SOURCE_CONTINUE;
+		}
+	}
+	if (++stuck < 4)		/* 4 x 500 ms */
+		return G_SOURCE_CONTINUE;
+	stuck = 0;
+	g_warning("releasing stuck mouse capture");
+	ReleaseCapture();
+	gdk_seat_ungrab(gdk_display_get_default_seat(gdk_display_get_default()));
+	return G_SOURCE_CONTINUE;
+}
+
+void gtkut_w32_modal_hook_init(void)
+{
+	if (gtkut_w32_modal_hook == NULL) {
+		gtkut_w32_modal_hook = SetWindowsHookExW(WH_CALLWNDPROC,
+				gtkut_w32_modal_hook_proc, NULL, GetCurrentThreadId());
+		g_timeout_add(500, gtkut_w32_capture_watchdog, NULL);
+	}
+}
+
+gboolean gtkut_w32_in_modal_loop(void)
+{
+	/* safety net: never report "modal" while no mouse button is down
+	 * and no menu is open for long; a lost EXIT message must not block
+	 * mail processing forever */
+	if (gtkut_w32_modal_depth > 0 &&
+	    !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
+	    !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
+		GUITHREADINFO gti;
+		memset(&gti, 0, sizeof(gti));
+		gti.cbSize = sizeof(gti);
+		if (GetGUIThreadInfo(GetCurrentThreadId(), &gti) &&
+		    !(gti.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE)))
+			gtkut_w32_modal_depth = 0;
+	}
+	return gtkut_w32_modal_depth > 0;
+}
+#endif

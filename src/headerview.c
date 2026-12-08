@@ -41,6 +41,10 @@
 #include "addrindex.h"
 #include "hooks.h"
 #include "avatars.h"
+#include "procheader.h"
+#include "procmsg.h"
+#include "file-utils.h"
+#include "utils.h"
 
 static gint headerview_show_avatar	(HeaderView	*headerview,
 					 MsgInfo	*msginfo);
@@ -48,6 +52,158 @@ static gint headerview_show_contact_pic	(HeaderView	*headerview,
 					 MsgInfo	*msginfo);
 static void headerview_save_contact_pic	(HeaderView	*headerview,
 					 MsgInfo	*msginfo);
+
+/* --- selecting / copying header fields --- */
+
+static GtkWidget **headerview_body_labels(HeaderView *headerview, GtkWidget **l)
+{
+	l[0] = headerview->from_body_label;
+	l[1] = headerview->to_body_label;
+	l[2] = headerview->ng_body_label;
+	l[3] = headerview->subject_body_label;
+	l[4] = headerview->date_body_label;
+	l[5] = headerview->tags_body_label;
+	l[6] = headerview->deliv_body_label;
+	l[7] = NULL;
+	return l;
+}
+
+void headerview_unselect(HeaderView *headerview)
+{
+	GtkWidget *l[8];
+	gint i, s, e;
+
+	if (headerview == NULL)
+		return;
+	headerview_body_labels(headerview, l);
+	for (i = 0; l[i] != NULL; i++)
+		if (gtk_label_get_selection_bounds(GTK_LABEL(l[i]), &s, &e))
+			gtk_label_select_region(GTK_LABEL(l[i]), 0, 0);
+}
+
+gboolean headerview_copy_selection(HeaderView *headerview)
+{
+	GtkWidget *l[8];
+	gint i, s, e;
+
+	if (headerview == NULL)
+		return FALSE;
+	headerview_body_labels(headerview, l);
+	for (i = 0; l[i] != NULL; i++) {
+		const gchar *text = gtk_label_get_text(GTK_LABEL(l[i]));
+
+		if (gtk_widget_get_visible(l[i]) && text && *text &&
+		    gtk_label_get_selection_bounds(GTK_LABEL(l[i]), &s, &e) &&
+		    s != e) {
+			const gchar *ps = g_utf8_offset_to_pointer(text, MIN(s, e));
+			const gchar *pe = g_utf8_offset_to_pointer(text, MAX(s, e));
+
+			gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+					       ps, pe - ps);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* double-click: the whole field (GTK would select one word, and stops at
+ * '@' and '.' in addresses), copied right away */
+static gboolean headerview_select_field_idle(gpointer data)
+{
+	GtkWidget *label = GTK_WIDGET(data);
+	const gchar *text = gtk_label_get_text(GTK_LABEL(label));
+
+	if (text && *text) {
+		gtk_label_select_region(GTK_LABEL(label), 0, -1);
+		gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+				       text, -1);
+	}
+	g_object_unref(label);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean headerview_label_pressed(GtkWidget *widget, GdkEventButton *event,
+					 gpointer data)
+{
+	HeaderView *headerview = (HeaderView *)data;
+	GtkWidget *l[8];
+	gint i;
+
+	if (event->button != 1)
+		return FALSE;
+	/* only one field selected at a time */
+	headerview_body_labels(headerview, l);
+	for (i = 0; l[i] != NULL; i++)
+		if (l[i] != widget)
+			gtk_label_select_region(GTK_LABEL(l[i]), 0, 0);
+	if (event->type == GDK_2BUTTON_PRESS)
+		/* after GTK's own word selection */
+		g_idle_add(headerview_select_field_idle, g_object_ref(widget));
+	return FALSE;
+}
+
+static void headerview_connect_dblclick(HeaderView *headerview)
+{
+	GtkWidget *l[8];
+	gint i;
+
+	headerview_body_labels(headerview, l);
+	for (i = 0; l[i] != NULL; i++)
+		g_signal_connect(l[i], "button-press-event",
+				 G_CALLBACK(headerview_label_pressed), headerview);
+}
+
+/* the address the receiving server delivered the mail to; the To: header
+ * is free text from the sender (Bcc spam: "To: Recipients <x@y>") */
+static gchar *headerview_get_delivered_to(MsgInfo *msginfo)
+{
+	HeaderEntry hentry[] = {{"Envelope-To:",   NULL, FALSE},
+				{"Delivered-To:",  NULL, FALSE},
+				{"X-Original-To:", NULL, FALSE},
+				{"X-Envelope-To:", NULL, FALSE},
+				{NULL,             NULL, FALSE}};
+	gchar *found[4] = {NULL, NULL, NULL, NULL};
+	gchar *buf = NULL, *file, *ret = NULL;
+	FILE *fp;
+	gint hnum, i;
+
+	if (msginfo == NULL)
+		return NULL;
+	file = procmsg_get_message_file_path(msginfo);
+	/* only local / cached files, never trigger a download */
+	if (file == NULL || !is_file_exist(file)) {
+		g_free(file);
+		return NULL;
+	}
+	fp = claws_fopen(file, "rb");
+	g_free(file);
+	if (fp == NULL)
+		return NULL;
+	/* the first (topmost) one of each kind is the final delivery */
+	while ((hnum = procheader_get_one_field(&buf, fp, hentry)) != -1) {
+		if (hnum >= 0 && hnum < 4 && found[hnum] == NULL) {
+			gchar *v = g_strdup(buf + strlen(hentry[hnum].name));
+
+			g_strstrip(v);
+			if (*v)
+				found[hnum] = v;
+			else
+				g_free(v);
+		}
+		g_free(buf);
+		buf = NULL;
+	}
+	claws_fclose(fp);
+	for (i = 0; i < 4; i++) {
+		if (ret == NULL && found[i] != NULL)
+			ret = found[i];
+		else
+			g_free(found[i]);
+	}
+	if (ret && strchr(ret, '<') && !strchr(ret, ','))
+		extract_address(ret);
+	return ret;
+}
 
 HeaderView *headerview_create(void)
 {
@@ -67,6 +223,10 @@ HeaderView *headerview_create(void)
 	GtkWidget *subject_body_label;
 	GtkWidget *tags_header_label;
 	GtkWidget *tags_body_label;
+	GtkWidget *date_header_label;
+	GtkWidget *date_body_label;
+	GtkWidget *deliv_header_label;
+	GtkWidget *deliv_body_label;
 
 	debug_print("Creating header view...\n");
 	headerview = g_new0(HeaderView, 1);
@@ -95,6 +255,18 @@ HeaderView *headerview_create(void)
 	subject_body_label   = gtk_label_new("");
 	tags_header_label = gtk_label_new(_("Tags:"));
 	tags_body_label   = gtk_label_new("");
+	date_header_label = gtk_label_new(prefs_common_translated_header_name("Date:"));
+	date_body_label   = gtk_label_new("");
+	gtk_label_set_selectable(GTK_LABEL(date_body_label), TRUE);
+	gtk_widget_set_can_focus(date_body_label, FALSE);
+	deliv_header_label = gtk_label_new(_("Delivered to:"));
+	deliv_body_label   = gtk_label_new("");
+	gtk_label_set_selectable(GTK_LABEL(deliv_body_label), TRUE);
+	gtk_widget_set_can_focus(deliv_body_label, FALSE);
+	gtk_widget_set_tooltip_text(deliv_header_label,
+		_("The address the mail was actually delivered to (Envelope-To / "
+		  "Delivered-To), set by the receiving server. The To: line is "
+		  "written by the sender and can be anything."));
 
 	gtk_label_set_selectable(GTK_LABEL(from_body_label), TRUE);
 	gtk_label_set_selectable(GTK_LABEL(to_body_label), TRUE);
@@ -112,10 +284,14 @@ HeaderView *headerview_create(void)
 	gtk_box_pack_start(GTK_BOX(hbox1), from_body_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox1), to_header_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox1), to_body_label, TRUE, TRUE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox1), deliv_header_label, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox1), deliv_body_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox1), ng_header_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox1), ng_body_label, TRUE, TRUE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox2), subject_header_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox2), subject_body_label, TRUE, TRUE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox2), date_header_label, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(hbox2), date_body_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox3), tags_header_label, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(hbox3), tags_body_label, TRUE, TRUE, 0);
 
@@ -139,6 +315,12 @@ HeaderView *headerview_create(void)
 	headerview->subject_body_label   = subject_body_label;
 	headerview->tags_header_label = tags_header_label;
 	headerview->tags_body_label   = tags_body_label;
+	headerview->date_header_label = date_header_label;
+	headerview->date_body_label   = date_body_label;
+	headerview->deliv_header_label = deliv_header_label;
+	headerview->deliv_body_label   = deliv_body_label;
+
+	headerview_connect_dblclick(headerview);
 
 	gtk_widget_show_all(hbox);
 
@@ -157,6 +339,8 @@ void headerview_set_font(HeaderView *headerview)
 		gtk_widget_override_font(headerview->ng_body_label, normalfont);
 		gtk_widget_override_font(headerview->subject_body_label, normalfont);
 		gtk_widget_override_font(headerview->tags_body_label, normalfont);
+		gtk_widget_override_font(headerview->date_body_label, normalfont);
+		gtk_widget_override_font(headerview->deliv_body_label, normalfont);
 		pango_font_description_free(normalfont);
 	}
 
@@ -172,6 +356,8 @@ void headerview_set_font(HeaderView *headerview)
 		gtk_widget_override_font(headerview->ng_header_label, boldfont);
 		gtk_widget_override_font(headerview->subject_header_label, boldfont);
 		gtk_widget_override_font(headerview->tags_header_label, boldfont);
+		gtk_widget_override_font(headerview->date_header_label, boldfont);
+		gtk_widget_override_font(headerview->deliv_header_label, boldfont);
 		pango_font_description_free(boldfont);
 	}
 }
@@ -210,6 +396,24 @@ void headerview_show(HeaderView *headerview, MsgInfo *msginfo)
 			   msginfo->subject ? msginfo->subject :
 			   _("(No Subject)"));
 	gtk_label_set_ellipsize(GTK_LABEL(headerview->subject_body_label), TRUE);
+	/* same format as the date column of the message list */
+	if (msginfo->date_t > 0) {
+		gchar date[80];
+
+		procheader_date_get_localtime(date, sizeof(date), msginfo->date_t);
+		gtk_label_set_text(GTK_LABEL(headerview->date_body_label), date);
+	} else if (msginfo->date)
+		gtk_label_set_text(GTK_LABEL(headerview->date_body_label), msginfo->date);
+	{
+		gchar *deliv = headerview_get_delivered_to(msginfo);
+
+		if (deliv) {
+			gtk_label_set_text(GTK_LABEL(headerview->deliv_body_label), deliv);
+			gtk_widget_show(headerview->deliv_header_label);
+			gtk_widget_show(headerview->deliv_body_label);
+			g_free(deliv);
+		}
+	}
 	if (tags) {
 		gtk_label_set_text(GTK_LABEL(headerview->tags_body_label),
 				   tags);
@@ -366,6 +570,10 @@ void headerview_clear(HeaderView *headerview)
 	gtk_label_set_text(GTK_LABEL(headerview->ng_body_label), "");
 	gtk_label_set_text(GTK_LABEL(headerview->subject_body_label), "");
 	gtk_label_set_text(GTK_LABEL(headerview->tags_body_label), "");
+	gtk_label_set_text(GTK_LABEL(headerview->date_body_label), "");
+	gtk_label_set_text(GTK_LABEL(headerview->deliv_body_label), "");
+	gtk_widget_hide(headerview->deliv_header_label);
+	gtk_widget_hide(headerview->deliv_body_label);
 	gtk_widget_hide(headerview->to_header_label);
 	gtk_widget_hide(headerview->to_body_label);
 	gtk_widget_hide(headerview->ng_header_label);

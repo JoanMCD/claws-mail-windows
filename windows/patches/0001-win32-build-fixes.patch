@@ -1,0 +1,32 @@
+diff -ruN -x '*.orig' -x '*.rej' a/src/pop.c b/src/pop.c
+--- a/src/pop.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/pop.c	2026-12-07 16:46:33.745591900 +0100
+@@ -44,6 +44,28 @@
+ 
+ #ifdef USE_OAUTH2
+ #include "defs.h"
++
++#ifdef G_OS_WIN32
++/* memmem() is a GNU extension missing from the Windows C runtime */
++static void *pop3_memmem(const void *haystack, size_t hlen,
++			 const void *needle, size_t nlen)
++{
++	const guchar *h = haystack;
++	const guchar *n = needle;
++	size_t i;
++
++	if (nlen == 0)
++		return (void *)haystack;
++	if (hlen < nlen)
++		return NULL;
++	for (i = 0; i + nlen <= hlen; i++) {
++		if (h[i] == n[0] && memcmp(h + i, n, nlen) == 0)
++			return (void *)(h + i);
++	}
++	return NULL;
++}
++#define memmem pop3_memmem
++#endif
+ #endif
+ 
+ static gint pop3_greeting_recv		(Pop3Session *session,

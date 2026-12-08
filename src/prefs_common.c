@@ -984,6 +984,22 @@ static PrefParam param[] = {
 	{"io_timeout_secs", "60", &prefs_common.io_timeout_secs,
 	 P_INT, NULL, NULL, NULL},
 #endif
+	{"inc_max_parallel", "4", &prefs_common.inc_max_parallel,
+	 P_INT, NULL, NULL, NULL},
+	{"inc_max_per_host", "2", &prefs_common.inc_max_per_host,
+	 P_INT, NULL, NULL, NULL},
+	{"inc_host_fail_threshold", "2", &prefs_common.inc_host_fail_threshold,
+	 P_INT, NULL, NULL, NULL},
+	{"inc_host_backoff_mins", "30", &prefs_common.inc_host_backoff_mins,
+	 P_INT, NULL, NULL, NULL},
+#ifdef G_OS_WIN32
+	/* off on Windows: the tray icon blinks instead, and a window shown
+	 * without activation can stall GTK's redraw until Alt-Tab */
+	{"inc_error_popup", "FALSE", &prefs_common.inc_error_popup,
+#else
+	{"inc_error_popup", "TRUE", &prefs_common.inc_error_popup,
+#endif
+	 P_BOOL, NULL, NULL, NULL},
 	{"hide_score", "-9999", &prefs_common.kill_score, P_INT,
 	 NULL, NULL, NULL},
 	{"important_score", "1", &prefs_common.important_score, P_INT,

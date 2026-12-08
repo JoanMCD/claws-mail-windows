@@ -1239,13 +1239,23 @@ gint msgcache_write(const gchar *cache_file, const gchar *mark_file, const gchar
 		g_free(new_tags);
 		return -1;
 	} else {
-		/* switch files */
-		if (cache_file)
-			move_file(new_cache, cache_file, TRUE);
-		if (mark_file)
-			move_file(new_mark, mark_file, TRUE);
-		if (tags_file)
-			move_file(new_tags, tags_file, TRUE);
+		/* switch files; on failure keep the item dirty so the
+		 * cache is written again later instead of being lost */
+		gint move_err = 0;
+
+		if (cache_file && move_file(new_cache, cache_file, TRUE) < 0)
+			move_err = -1;
+		if (mark_file && move_file(new_mark, mark_file, TRUE) < 0)
+			move_err = -1;
+		if (tags_file && move_file(new_tags, tags_file, TRUE) < 0)
+			move_err = -1;
+		if (move_err < 0) {
+			g_warning("msgcache_write: could not replace cache files");
+			g_free(new_cache);
+			g_free(new_mark);
+			g_free(new_tags);
+			return -1;
+		}
 		cache->last_access = time(NULL);
 	}
 

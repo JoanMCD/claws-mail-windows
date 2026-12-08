@@ -29,6 +29,13 @@
 #include <glib.h>
 #include <glib/gi18n.h>
 #include <errno.h>
+#include <string.h>
+#ifdef G_OS_WIN32
+#  include <winsock2.h>
+#else
+#  include <sys/socket.h>
+#  include <sys/time.h>
+#endif
 #include <pthread.h>
 
 #include "claws.h"
@@ -191,73 +198,91 @@ void ssl_done(void)
 	gnutls_global_deinit();
 }
 
-#ifdef USE_PTHREAD
-static void *SSL_connect_thread(void *data)
+/* TLS handshake
+ *
+ * gnutls_handshake() runs blocking in a worker thread.  The socket gets
+ * SO_RCVTIMEO/SO_SNDTIMEO and the retry loop a deadline, so a stalled
+ * server (e.g. one that accepts TCP but never answers the ClientHello)
+ * makes the handshake fail after io_timeout instead of hanging; the thread
+ * therefore always terminates and is joined -- no pthread_cancel(), which
+ * could leave gnutls/winpthreads state corrupted.
+ */
+typedef struct _SSLHandshake {
+	gnutls_session_t session;
+	gnutls_certificate_credentials_t xcred;
+	SockInfo *sockinfo;
+	guint timeout_secs;
+	gint result;
+	gint done;		/* atomic */
+	gint cancelled;		/* atomic */
+	GThread *thread;
+} SSLHandshake;
+
+static void ssl_set_socket_timeouts(SockInfo *sockinfo, guint secs)
 {
-	thread_data *td = (thread_data *)data;
-	int result = -1;
-
-	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-	pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
-
-	do {
-		result = gnutls_handshake(td->ssl);
-	} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
-
-	td->done = TRUE; /* let the caller thread join() */
-	return GINT_TO_POINTER(result);
+#ifdef G_OS_WIN32
+	DWORD ms = secs * 1000;
+	setsockopt(sockinfo->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
+	setsockopt(sockinfo->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
+#else
+	struct timeval tv;
+	tv.tv_sec = secs;
+	tv.tv_usec = 0;
+	setsockopt(sockinfo->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(sockinfo->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 }
-#endif
 
-static gint SSL_connect_nb(gnutls_session_t ssl)
+static gint ssl_handshake_run(SSLHandshake *hs)
 {
-	int result;
-#ifdef USE_PTHREAD
-	thread_data *td = g_new0(thread_data, 1);
-	pthread_t pt;
-	void *res = NULL;
-	time_t start_time = time(NULL);
-	gboolean killed = FALSE;
-	
-	td->ssl  = ssl;
-	td->done = FALSE;
-	
-	/* try to create a thread to initialize the SSL connection,
-	 * fallback to blocking method in case of problem 
-	 */
-	if (pthread_create(&pt, NULL, SSL_connect_thread, td) != 0) {
-		do {
-			result = gnutls_handshake(td->ssl);
-		} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
-		return result;
-	}
-	debug_print("waiting for SSL_connect thread...\n");
-	while(!td->done) {
-		/* don't let the interface freeze while waiting */
-		claws_do_idle();
-		if (time(NULL) - start_time > 30) {
-			pthread_cancel(pt);
-			td->done = TRUE;
-			killed = TRUE;
-		}
-	}
+	gint64 deadline = g_get_monotonic_time() +
+		(gint64)hs->timeout_secs * G_USEC_PER_SEC;
+	gint result;
 
-	/* get the thread's return value and clean its resources */
-	pthread_join(pt, &res);
-	g_free(td);
-	
-	if (killed) {
-		res = GINT_TO_POINTER(-1);
-	}
-	debug_print("SSL_connect thread returned %d\n", 
-			GPOINTER_TO_INT(res));
-	
-	return GPOINTER_TO_INT(res);
-#else /* USE_PTHREAD */
 	do {
-		result = gnutls_handshake(ssl);
+		if (g_atomic_int_get(&hs->cancelled))
+			return GNUTLS_E_INTERRUPTED;
+		result = gnutls_handshake(hs->session);
+		if (result >= 0)
+			break;
+		if (g_get_monotonic_time() > deadline) {
+			result = GNUTLS_E_TIMEDOUT;
+			break;
+		}
+		if (result == GNUTLS_E_AGAIN) {
+			/* non-blocking socket (STARTTLS with an active watch on
+			 * Windows): wait for readiness instead of spinning; the
+			 * short timeout also lets cancellation take effect */
+			fd_set fds;
+			struct timeval tv;
+
+			tv.tv_sec = 0;
+			tv.tv_usec = 250000;
+			FD_ZERO(&fds);
+			FD_SET(hs->sockinfo->sock, &fds);
+			if (gnutls_record_get_direction(hs->session))
+				select(hs->sockinfo->sock + 1, NULL, &fds, NULL, &tv);
+			else
+				select(hs->sockinfo->sock + 1, &fds, NULL, NULL, &tv);
+		}
 	} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
-#endif
+
+	return result;
+}
+
+static gpointer ssl_handshake_thread(gpointer data)
+{
+	SSLHandshake *hs = (SSLHandshake *)data;
+
+	hs->result = ssl_handshake_run(hs);
+	g_atomic_int_set(&hs->done, 1);
+	return NULL;
+}
+
+static guint ssl_handshake_timeout(void)
+{
+	guint t = sock_get_io_timeout();
+	return t > 0 ? t : 60;
 }
 
 gnutls_x509_crt_t *ssl_get_certificate_chain(gnutls_session_t session, unsigned int *list_len)
@@ -308,20 +333,22 @@ gnutls_x509_crt_t *ssl_get_certificate_chain(gnutls_session_t session, unsigned 
 	return certs;
 }
 
-gboolean ssl_init_socket(SockInfo *sockinfo)
+/* Prepares a gnutls session on an already connected socket. */
+static gboolean ssl_socket_setup(SockInfo *sockinfo, gnutls_session_t *out_session,
+				 gnutls_certificate_credentials_t *out_xcred)
 {
-	gnutls_session_t session;
-	int r;
-	unsigned int i, cert_list_length;
-	gnutls_x509_crt_t *certs = NULL;
+	gnutls_session_t session = NULL;
 	gnutls_certificate_credentials_t xcred;
+	int r;
 
 	if (gnutls_certificate_allocate_credentials (&xcred) != 0)
 		return FALSE;
 
 	r = gnutls_init(&session, GNUTLS_CLIENT);
-	if (session == NULL || r != 0)
+	if (session == NULL || r != 0) {
+		gnutls_certificate_free_credentials(xcred);
 		return FALSE;
+	}
 
 	if (sockinfo->gnutls_priority && strlen(sockinfo->gnutls_priority)) {
 		r = gnutls_priority_set_direct(session, sockinfo->gnutls_priority, NULL);
@@ -354,7 +381,7 @@ gboolean ssl_init_socket(SockInfo *sockinfo)
 		r = gnutls_certificate_set_x509_trust_file(xcred, claws_ssl_get_cert_file(),  GNUTLS_X509_FMT_PEM);
 		if (r < 0)
 			g_warning("can't read SSL_CERT_FILE '%s': %s",
-				claws_ssl_get_cert_file(), 
+				claws_ssl_get_cert_file(),
 				gnutls_strerror(r));
 	} else {
 		debug_print("Can't find SSL ca-certificates file\n");
@@ -367,12 +394,19 @@ gboolean ssl_init_socket(SockInfo *sockinfo)
 	debug_print("setting certificate callback function\n");
 	gnutls_certificate_set_retrieve_function2(xcred, gnutls_cert_cb);
 
-	if ((r = SSL_connect_nb(session)) < 0) {
-		g_warning("TLS connection failed (%s)", gnutls_strerror(r));
-		gnutls_certificate_free_credentials(xcred);
-		gnutls_deinit(session);
-		return FALSE;
-	}
+	*out_session = session;
+	*out_xcred = xcred;
+	return TRUE;
+}
+
+/* After a successful handshake: verify the server certificate chain (may
+ * show a dialog, so main thread only) and attach the session to the socket.
+ * Frees session and credentials on failure. */
+static gboolean ssl_socket_finish(SockInfo *sockinfo, gnutls_session_t session,
+				  gnutls_certificate_credentials_t xcred)
+{
+	unsigned int i, cert_list_length;
+	gnutls_x509_crt_t *certs = NULL;
 
 	/* Get server's certificate (note: beware of dynamic allocation) */
 	certs = ssl_get_certificate_chain(session, &cert_list_length);
@@ -400,6 +434,168 @@ gboolean ssl_init_socket(SockInfo *sockinfo)
 	sockinfo->ssl = session;
 	sockinfo->xcred = xcred;
 	return TRUE;
+}
+
+/* Synchronous variant (STARTTLS, OAuth2): the handshake runs in a thread
+ * while the GUI keeps being serviced. */
+gboolean ssl_init_socket(SockInfo *sockinfo)
+{
+	SSLHandshake hs;
+	int r;
+
+	memset(&hs, 0, sizeof(hs));
+	if (!ssl_socket_setup(sockinfo, &hs.session, &hs.xcred))
+		return FALSE;
+
+	hs.sockinfo = sockinfo;
+	hs.timeout_secs = ssl_handshake_timeout();
+	ssl_set_socket_timeouts(sockinfo, hs.timeout_secs);
+
+	hs.thread = g_thread_try_new("ssl-handshake", ssl_handshake_thread, &hs, NULL);
+	if (hs.thread == NULL) {
+		hs.result = ssl_handshake_run(&hs);
+	} else {
+		debug_print("waiting for TLS handshake thread...\n");
+		while (!g_atomic_int_get(&hs.done))
+			claws_do_idle();	/* keep the GUI alive */
+		g_thread_join(hs.thread);
+	}
+	ssl_set_socket_timeouts(sockinfo, 0);
+	r = hs.result;
+	debug_print("TLS handshake returned %d\n", r);
+
+	if (r < 0) {
+		g_warning("TLS connection failed (%s)", gnutls_strerror(r));
+		gnutls_certificate_free_credentials(hs.xcred);
+		gnutls_deinit(hs.session);
+		return FALSE;
+	}
+
+	return ssl_socket_finish(sockinfo, hs.session, hs.xcred);
+}
+
+/* Asynchronous variant: returns at once, calls func(sockinfo, success, data)
+ * from the main loop when done.  After ssl_init_socket_async_cancel() the
+ * handshake object owns (and eventually closes) sockinfo, and func is not
+ * called. */
+struct _SSLAsyncHandshake {
+	SSLHandshake hs;
+	SSLInitDoneFunc func;
+	gpointer data;
+	gboolean finishing;
+	guint idle_id;
+};
+
+static void ssl_async_free(SSLAsyncHandshake *ah, gboolean close_sock)
+{
+	if (ah->hs.session) {
+		gnutls_certificate_free_credentials(ah->hs.xcred);
+		gnutls_deinit(ah->hs.session);
+	}
+	if (close_sock)
+		sock_close(ah->hs.sockinfo, TRUE);
+	g_free(ah);
+}
+
+static gboolean ssl_async_poll(gpointer data)
+{
+	SSLAsyncHandshake *ah = (SSLAsyncHandshake *)data;
+	SockInfo *sockinfo = ah->hs.sockinfo;
+	gnutls_session_t session;
+	gnutls_certificate_credentials_t xcred;
+	gboolean ok;
+
+	if (!g_atomic_int_get(&ah->hs.done))
+		return G_SOURCE_CONTINUE;
+
+	ah->idle_id = 0;
+	g_thread_join(ah->hs.thread);
+	ah->hs.thread = NULL;
+
+	if (g_atomic_int_get(&ah->hs.cancelled)) {
+		debug_print("TLS handshake cancelled\n");
+		ssl_async_free(ah, TRUE);
+		return G_SOURCE_REMOVE;
+	}
+
+	ssl_set_socket_timeouts(sockinfo, 0);
+	debug_print("TLS handshake returned %d\n", ah->hs.result);
+
+	if (ah->hs.result < 0) {
+		SSLInitDoneFunc func = ah->func;
+		gpointer fdata = ah->data;
+
+		g_warning("TLS connection failed (%s)", gnutls_strerror(ah->hs.result));
+		ssl_async_free(ah, FALSE);	/* frees session, keeps socket */
+		func(sockinfo, FALSE, fdata);
+		return G_SOURCE_REMOVE;
+	}
+
+	/* hand session over to ssl_socket_finish, which frees it on failure */
+	session = ah->hs.session;
+	xcred = ah->hs.xcred;
+	ah->hs.session = NULL;
+	ah->finishing = TRUE;
+	ok = ssl_socket_finish(sockinfo, session, xcred);	/* may run a dialog */
+	ah->finishing = FALSE;
+
+	if (g_atomic_int_get(&ah->hs.cancelled)) {
+		/* cancelled while the certificate dialog was up */
+		ssl_async_free(ah, TRUE);	/* sock_close frees sockinfo->ssl */
+		return G_SOURCE_REMOVE;
+	}
+
+	{
+		SSLInitDoneFunc func = ah->func;
+		gpointer fdata = ah->data;
+		g_free(ah);
+		func(sockinfo, ok, fdata);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+SSLAsyncHandshake *ssl_init_socket_async(SockInfo *sockinfo,
+					 SSLInitDoneFunc func, gpointer data)
+{
+	SSLAsyncHandshake *ah = g_new0(SSLAsyncHandshake, 1);
+
+	ah->func = func;
+	ah->data = data;
+	ah->hs.sockinfo = sockinfo;
+	ah->hs.timeout_secs = ssl_handshake_timeout();
+
+	if (!ssl_socket_setup(sockinfo, &ah->hs.session, &ah->hs.xcred)) {
+		g_free(ah);
+		return NULL;
+	}
+	ssl_set_socket_timeouts(sockinfo, ah->hs.timeout_secs);
+
+	ah->hs.thread = g_thread_try_new("ssl-handshake", ssl_handshake_thread,
+					 &ah->hs, NULL);
+	if (ah->hs.thread == NULL) {
+		ssl_set_socket_timeouts(sockinfo, 0);
+		ssl_async_free(ah, FALSE);
+		return NULL;
+	}
+	/* 50 ms polling of an atomic flag; cheap and avoids cross-thread
+	 * main-context wakeups racing with cancellation */
+	ah->idle_id = g_timeout_add(50, ssl_async_poll, ah);
+	return ah;
+}
+
+void ssl_init_socket_async_cancel(SSLAsyncHandshake *ah)
+{
+	if (ah == NULL)
+		return;
+	g_atomic_int_set(&ah->hs.cancelled, 1);
+	if (!ah->finishing) {
+		/* unblock recv()/send() in the worker */
+#ifdef G_OS_WIN32
+		shutdown(ah->hs.sockinfo->sock, SD_BOTH);
+#else
+		shutdown(ah->hs.sockinfo->sock, SHUT_RDWR);
+#endif
+	}
 }
 
 void ssl_done_socket(SockInfo *sockinfo)

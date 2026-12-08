@@ -2437,6 +2437,25 @@ static gint textview_key_pressed(GtkWidget *widget, GdkEventKey *event,
 	if (messageview->mainwin)
 		summaryview = messageview->mainwin->summaryview;
 
+	/* textview_copy_own_selection */
+	if ((event->state & GDK_CONTROL_MASK) &&
+	    !(event->state & (GDK_SHIFT_MASK | GDK_MOD1_MASK)) &&
+	    (event->keyval == GDK_KEY_c || event->keyval == GDK_KEY_C ||
+	     event->keyval == GDK_KEY_Insert || event->keyval == GDK_KEY_KP_Insert)) {
+		GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(textview->text));
+
+		if (gtk_text_buffer_get_selection_bounds(buf, NULL, NULL)) {
+			gchar *sel = gtkut_text_view_get_selection(GTK_TEXT_VIEW(textview->text));
+
+			if (sel) {
+				gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+						       sel, -1);
+				g_free(sel);
+			}
+			return TRUE;
+		}
+	}
+
 	switch (event->keyval) {
 	case GDK_KEY_Tab:
 	case GDK_KEY_Left:

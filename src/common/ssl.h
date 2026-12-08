@@ -42,6 +42,15 @@ typedef enum {
 void ssl_init				(void);
 void ssl_done				(void);
 gboolean ssl_init_socket		(SockInfo	*sockinfo);
+
+typedef struct _SSLAsyncHandshake SSLAsyncHandshake;
+typedef void (*SSLInitDoneFunc)		(SockInfo	*sockinfo,
+					 gboolean	 success,
+					 gpointer	 data);
+SSLAsyncHandshake *ssl_init_socket_async	(SockInfo	*sockinfo,
+					 SSLInitDoneFunc func,
+					 gpointer	 data);
+void ssl_init_socket_async_cancel	(SSLAsyncHandshake *handshake);
 void ssl_done_socket			(SockInfo	*sockinfo);
 
 typedef struct _SSLClientCertHookData SSLClientCertHookData;

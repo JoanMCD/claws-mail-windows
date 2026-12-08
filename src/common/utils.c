@@ -2755,6 +2755,49 @@ static void encode_uri(gchar *encoded_uri, gint bufsize, const gchar *uri)
 }
 #endif
 
+#ifdef G_OS_WIN32
+/* Links come from mail bodies, HTML parts, PDFs and invitations, i.e. from
+ * the sender.  ShellExecute() hands any scheme to its registered handler:
+ * file://\\host\share (leaks the NTLM hash, runs remote files), search-ms:,
+ * ms-msdt: and friends.  Only plain web/mail links are opened, plus local
+ * HTML files (address book export). */
+static gboolean w32_open_uri_allowed(const gchar *uri)
+{
+	/* what textview.c turns into links, minus gopher */
+	static const gchar *schemes[] = { "http:", "https:", "ftp:", "ftps:",
+		"sftp:", "webcal:", "webcals:", "mailto:", NULL };
+	const gchar *p;
+	gint i;
+
+	if (uri == NULL)
+		return FALSE;
+	while (g_ascii_isspace(*uri))
+		uri++;
+	for (p = uri; *p; p++)
+		if ((guchar)*p < 0x20 || *p == 0x7f)
+			return FALSE;	/* no control characters */
+
+	for (i = 0; schemes[i] != NULL; i++)
+		if (g_ascii_strncasecmp(uri, schemes[i], strlen(schemes[i])) == 0)
+			return TRUE;
+
+	if (g_ascii_strncasecmp(uri, "file:", 5) == 0) {
+		gchar *host = NULL;
+		gchar *path = g_filename_from_uri(uri, &host, NULL);
+		gchar *lower = path ? g_ascii_strdown(path, -1) : NULL;
+		gboolean ok = path != NULL && host == NULL &&
+			g_ascii_isalpha(path[0]) && path[1] == ':' &&
+			(g_str_has_suffix(lower, ".html") ||
+			 g_str_has_suffix(lower, ".htm"));
+		g_free(lower);
+		g_free(path);
+		g_free(host);
+		return ok;
+	}
+	return FALSE;
+}
+#endif
+
 gint open_uri(const gchar *uri, const gchar *cmdline)
 {
 
@@ -2790,7 +2833,22 @@ gint open_uri(const gchar *uri, const gchar *cmdline)
 
 	execute_command_line(buf, TRUE, NULL);
 #else
-	ShellExecute(NULL, "open", uri, NULL, NULL, SW_SHOW);
+	if (!w32_open_uri_allowed(uri)) {
+		g_warning("refusing to open URI: %s", uri ? uri : "(null)");
+		return -1;
+	} else {
+		gunichar2 *uri16;
+
+		while (g_ascii_isspace(*uri))
+			uri++;
+		uri16 = g_utf8_to_utf16(uri, -1, NULL, NULL, NULL);
+		if (uri16 == NULL)
+			return -1;
+		/* wide variant: UTF-8 links with non-ASCII characters used to
+		 * arrive garbled through the ANSI ShellExecute */
+		ShellExecuteW(NULL, L"open", (LPCWSTR)uri16, NULL, NULL, SW_SHOW);
+		g_free(uri16);
+	}
 #endif
 	return 0;
 }

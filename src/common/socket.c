@@ -23,6 +23,7 @@
 
 #include <glib.h>
 #include <glib/gi18n.h>
+#include <gio/gio.h>
 
 #include <sys/time.h>
 #include <sys/types.h>
@@ -198,6 +199,11 @@ gint sock_cleanup(void)
 	WSACleanup();
 #endif
 	return 0;
+}
+
+guint sock_get_io_timeout(void)
+{
+	return io_timeout;
 }
 
 gint sock_set_io_timeout(guint sec)
@@ -699,6 +705,7 @@ static void sock_address_list_free(GList *addr_list)
 	g_list_free(addr_list);
 }
 
+#ifndef G_OS_WIN32
 /* asynchronous TCP connection */
 
 static gboolean sock_connect_async_cb(GIOChannel *source,
@@ -889,6 +896,256 @@ static gint sock_connect_address_list_async(SockConnectData *conn_data)
 
 	return 0;
 }
+
+#else /* G_OS_WIN32 */
+
+/* asynchronous TCP connection, Windows implementation
+ *
+ * The POSIX variant above forks a resolver child and drives a non-blocking
+ * connect() through errno/EINPROGRESS, neither of which works on Windows
+ * (no fork, connect() reports WSAEWOULDBLOCK, and the old thread-based
+ * resolver could not be cancelled safely).  Here name resolution and the
+ * connect (with a real timeout) run in a GTask worker thread; the result is
+ * delivered back in the main context.  Nothing in the worker touches GTK,
+ * logging or other non thread-safe Claws state.
+ *
+ * Ownership: a job lives until its GTask completes.  Cancelling only flags
+ * it; the completion callback then closes the socket and frees the job
+ * without calling the user callback.
+ */
+
+typedef struct _W32ConnectJob {
+	gint id;
+	gchar *hostname;
+	gushort port;
+	guint timeout_secs;
+	SockConnectFunc func;
+	gpointer data;
+	GCancellable *cancellable;
+	gboolean cancelled;
+	/* results, written by the worker thread */
+	SOCKET sock;
+	gchar *canonical_name;
+	gchar *error;
+} W32ConnectJob;
+
+static GList *w32_connect_jobs = NULL;
+
+static void w32_connect_job_free(W32ConnectJob *job)
+{
+	if (job->sock != INVALID_SOCKET)
+		closesocket(job->sock);
+	g_object_unref(job->cancellable);
+	g_free(job->canonical_name);
+	g_free(job->error);
+	g_free(job->hostname);
+	g_free(job);
+}
+
+/* connect with timeout; polls the cancellable every 250 ms */
+static gint w32_connect_with_timeout(SOCKET s, const struct sockaddr *addr,
+				     gint addrlen, guint timeout_secs,
+				     GCancellable *cancellable, gint *wsa_err)
+{
+	u_long nb = 1;
+	gint64 deadline = g_get_monotonic_time() +
+		(gint64)(timeout_secs ? timeout_secs : 60) * G_USEC_PER_SEC;
+
+	*wsa_err = 0;
+	ioctlsocket(s, FIONBIO, &nb);
+
+	if (connect(s, addr, addrlen) == 0)
+		goto connected;
+
+	*wsa_err = WSAGetLastError();
+	if (*wsa_err != WSAEWOULDBLOCK && *wsa_err != WSAEINPROGRESS)
+		return -1;
+
+	while (TRUE) {
+		fd_set wfds, efds;
+		struct timeval tv = { 0, 250000 };
+		gint r;
+
+		if (g_cancellable_is_cancelled(cancellable)) {
+			*wsa_err = WSAEINTR;
+			return -1;
+		}
+		if (g_get_monotonic_time() > deadline) {
+			*wsa_err = WSAETIMEDOUT;
+			return -1;
+		}
+		FD_ZERO(&wfds);
+		FD_ZERO(&efds);
+		FD_SET(s, &wfds);
+		FD_SET(s, &efds);
+		r = select(0, NULL, &wfds, &efds, &tv);
+		if (r == SOCKET_ERROR) {
+			*wsa_err = WSAGetLastError();
+			return -1;
+		}
+		if (r == 0)
+			continue;
+		if (FD_ISSET(s, &efds)) {
+			gint val = 0, len = sizeof(val);
+			getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&val, &len);
+			*wsa_err = val ? val : WSAECONNREFUSED;
+			return -1;
+		}
+		if (FD_ISSET(s, &wfds))
+			break;
+	}
+
+connected:
+	nb = 0;		/* callers expect a blocking socket, like sock_connect() */
+	ioctlsocket(s, FIONBIO, &nb);
+	*wsa_err = 0;
+	return 0;
+}
+
+static void w32_connect_thread(GTask *task, gpointer source_object,
+			       gpointer task_data, GCancellable *cancellable)
+{
+	W32ConnectJob *job = task_data;
+	struct addrinfo hints, *res = NULL, *ai;
+	gchar port_str[6];
+	gint gai_err, wsa_err = 0;
+
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_flags = AI_CANONNAME | AI_ADDRCONFIG;
+#ifdef INET6
+	hints.ai_family = AF_UNSPEC;
+#else
+	hints.ai_family = AF_INET;
+#endif
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+	g_snprintf(port_str, sizeof(port_str), "%d", job->port);
+
+	gai_err = getaddrinfo(job->hostname, port_str, &hints, &res);
+	if (gai_err != 0) {
+		/* gai_strerror() is neither thread-safe nor UTF-8 on Windows */
+		gchar *msg = g_win32_error_message(gai_err);
+		job->error = g_strdup_printf(_("%s:%s: host lookup failed (%s).\n"),
+					     job->hostname, port_str, msg);
+		g_free(msg);
+		g_task_return_boolean(task, FALSE);
+		return;
+	}
+	if (res && res->ai_canonname)
+		job->canonical_name = g_strdup(res->ai_canonname);
+
+	for (ai = res; ai != NULL; ai = ai->ai_next) {
+		SOCKET s;
+#ifndef INET6
+		if (ai->ai_family == AF_INET6)
+			continue;
+#endif
+		if (g_cancellable_is_cancelled(cancellable))
+			break;
+		s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (s == INVALID_SOCKET)
+			continue;
+		/* leave time for the next address (e.g. IPv4 after a dead
+		 * IPv6 route) before the session timeout hits */
+		if (w32_connect_with_timeout(s, ai->ai_addr, (gint)ai->ai_addrlen,
+					     ai->ai_next ? MIN(job->timeout_secs, 10)
+							 : job->timeout_secs,
+					     cancellable, &wsa_err) == 0) {
+			job->sock = s;
+			break;
+		}
+		closesocket(s);
+	}
+	freeaddrinfo(res);
+
+	if (job->sock == INVALID_SOCKET && job->error == NULL) {
+		gchar *msg = wsa_err ? g_win32_error_message(wsa_err)
+				     : g_strdup(_("no usable address"));
+		job->error = g_strdup_printf(_("%s:%d: connection failed (%s).\n"),
+					     job->hostname, job->port, msg);
+		g_free(msg);
+	}
+	g_task_return_boolean(task, job->sock != INVALID_SOCKET);
+}
+
+static void w32_connect_done(GObject *source_object, GAsyncResult *result,
+			     gpointer user_data)
+{
+	W32ConnectJob *job = g_task_get_task_data(G_TASK(result));
+	SockInfo *sockinfo = NULL;
+
+	w32_connect_jobs = g_list_remove(w32_connect_jobs, job);
+
+	if (job->cancelled) {
+		debug_print("sock_connect_async: job %d cancelled\n", job->id);
+		return;	/* job freed with the task */
+	}
+
+	if (job->sock != INVALID_SOCKET) {
+		sockinfo = g_new0(SockInfo, 1);
+		sockinfo->sock = (gint)job->sock;
+		sockinfo->sock_ch = g_io_channel_win32_new_socket((gint)job->sock);
+		sockinfo->hostname = g_strdup(job->hostname);
+		sockinfo->port = job->port;
+		sockinfo->state = CONN_ESTABLISHED;
+		sockinfo->canonical_name = job->canonical_name;
+		job->canonical_name = NULL;
+		job->sock = INVALID_SOCKET;	/* now owned by sockinfo */
+	} else if (job->error) {
+		log_error(LOG_PROTOCOL, "%s", job->error);
+	}
+
+	job->func(sockinfo, job->data);
+}
+
+gint sock_connect_async(const gchar *hostname, gushort port,
+			SockConnectFunc func, gpointer data)
+{
+	static gint id = 1;
+	W32ConnectJob *job;
+	GTask *task;
+
+	job = g_new0(W32ConnectJob, 1);
+	job->id = id++;
+	job->hostname = g_strdup(hostname);
+	job->port = port;
+	job->timeout_secs = io_timeout;
+	job->func = func;
+	job->data = data;
+	job->sock = INVALID_SOCKET;
+	job->cancellable = g_cancellable_new();
+
+	w32_connect_jobs = g_list_append(w32_connect_jobs, job);
+
+	task = g_task_new(NULL, job->cancellable, w32_connect_done, NULL);
+	g_task_set_task_data(task, job, (GDestroyNotify)w32_connect_job_free);
+	/* report our own result even if cancelled; w32_connect_done()
+	 * checks job->cancelled itself */
+	g_task_set_check_cancellable(task, FALSE);
+	g_task_run_in_thread(task, w32_connect_thread);
+	g_object_unref(task);
+
+	return job->id;
+}
+
+gint sock_connect_async_cancel(gint id)
+{
+	GList *cur;
+
+	for (cur = w32_connect_jobs; cur != NULL; cur = cur->next) {
+		W32ConnectJob *job = cur->data;
+		if (job->id == id) {
+			job->cancelled = TRUE;
+			g_cancellable_cancel(job->cancellable);
+			w32_connect_jobs = g_list_delete_link(w32_connect_jobs, cur);
+			return 0;
+		}
+	}
+	/* already completed: nothing to do */
+	return -1;
+}
+
+#endif /* G_OS_WIN32 */
 
 /* asynchronous DNS lookup */
 

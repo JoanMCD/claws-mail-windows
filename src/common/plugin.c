@@ -126,7 +126,13 @@ static gint list_find_by_plugin_filename(const Plugin *plugin, const gchar *file
 }
 
 static gboolean plugin_filename_is_standard_dir(const gchar *filename) {
+#ifdef G_OS_WIN32
+	/* paths are case-insensitive (s:\Claws vs S:\Claws); a case-sensitive
+	 * check made Claws store absolute plugin paths in the config */
+	return g_ascii_strncasecmp(filename, get_plugin_dir(), strlen(get_plugin_dir())) == 0;
+#else
 	return strncmp(filename, get_plugin_dir(), strlen(get_plugin_dir())) == 0;
+#endif
 }
 
 static gchar * plugin_canonical_name(const Plugin *plugin)
@@ -617,6 +623,35 @@ void plugin_load_all(const gchar *type)
 
 		g_strstrip(buf);
 		replace_old_plugin_name(buf);
+
+#ifdef G_OS_WIN32
+		/* a path into another Claws installation (e.g. the previous
+		 * version sharing this config): prefer our own build of the
+		 * plugin, a foreign one would not match this version */
+		if (buf[0] != '\0' && g_path_is_absolute(buf) &&
+		    !plugin_filename_is_standard_dir(buf)) {
+			gchar *base = g_path_get_basename(buf);
+			gchar *own = g_strconcat(get_plugin_dir(), base, NULL);
+
+			if (g_file_test(own, G_FILE_TEST_EXISTS)) {
+				Plugin *p;
+
+				debug_print("using own plugin %s instead of %s\n", own, buf);
+				p = plugin_load(own, &error);
+				if (p != NULL)
+					p->in_prefix_dir = TRUE;	/* saved as basename */
+				else {
+					g_warning("plugin loading error: %s", error);
+					g_free(error);
+				}
+				g_free(base);
+				g_free(own);
+				continue;
+			}
+			g_free(base);
+			g_free(own);
+		}
+#endif
 
 		if ((buf[0] != '\0') && (plugin_load(buf, &error) == NULL)) {
 			g_warning("plugin loading error: %s", error);

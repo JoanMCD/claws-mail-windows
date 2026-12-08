@@ -1,0 +1,4142 @@
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/file-utils.c b/src/common/file-utils.c
+--- a/src/common/file-utils.c	2024-08-14 17:53:55.000000000 +0200
++++ b/src/common/file-utils.c	2026-12-07 18:11:20.849423600 +0100
+@@ -709,10 +709,6 @@
+ 		errno = ENOENT;
+ 		return -1;
+ 	}
+-	if (is_file_exist(newpath)) {
+-		if (claws_unlink(newpath) < 0)
+-			FILE_OP_ERROR(newpath, "unlink");
+-	}
+ #endif
+ 	return g_rename(oldpath, newpath);
+ }
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/plugin.c b/src/common/plugin.c
+--- a/src/common/plugin.c	2024-02-10 20:23:32.000000000 +0100
++++ b/src/common/plugin.c	2026-12-07 20:22:02.471504700 +0100
+@@ -126,7 +126,13 @@
+ }
+ 
+ static gboolean plugin_filename_is_standard_dir(const gchar *filename) {
++#ifdef G_OS_WIN32
++	/* paths are case-insensitive (s:\Claws vs S:\Claws); a case-sensitive
++	 * check made Claws store absolute plugin paths in the config */
++	return g_ascii_strncasecmp(filename, get_plugin_dir(), strlen(get_plugin_dir())) == 0;
++#else
+ 	return strncmp(filename, get_plugin_dir(), strlen(get_plugin_dir())) == 0;
++#endif
+ }
+ 
+ static gchar * plugin_canonical_name(const Plugin *plugin)
+@@ -618,6 +624,35 @@
+ 		g_strstrip(buf);
+ 		replace_old_plugin_name(buf);
+ 
++#ifdef G_OS_WIN32
++		/* a path into another Claws installation (e.g. the previous
++		 * version sharing this config): prefer our own build of the
++		 * plugin, a foreign one would not match this version */
++		if (buf[0] != '\0' && g_path_is_absolute(buf) &&
++		    !plugin_filename_is_standard_dir(buf)) {
++			gchar *base = g_path_get_basename(buf);
++			gchar *own = g_strconcat(get_plugin_dir(), base, NULL);
++
++			if (g_file_test(own, G_FILE_TEST_EXISTS)) {
++				Plugin *p;
++
++				debug_print("using own plugin %s instead of %s\n", own, buf);
++				p = plugin_load(own, &error);
++				if (p != NULL)
++					p->in_prefix_dir = TRUE;	/* saved as basename */
++				else {
++					g_warning("plugin loading error: %s", error);
++					g_free(error);
++				}
++				g_free(base);
++				g_free(own);
++				continue;
++			}
++			g_free(base);
++			g_free(own);
++		}
++#endif
++
+ 		if ((buf[0] != '\0') && (plugin_load(buf, &error) == NULL)) {
+ 			g_warning("plugin loading error: %s", error);
+ 			g_free(error);
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/session.c b/src/common/session.c
+--- a/src/common/session.c	2022-05-06 12:11:03.000000000 +0200
++++ b/src/common/session.c	2026-12-07 18:09:25.675853300 +0100
+@@ -41,6 +41,12 @@
+ static gint session_connect_cb		(SockInfo	*sock,
+ 					 gpointer	 data);
+ static gint session_close		(Session	*session);
++static gint session_connect_finish	(Session	*session);
++#ifdef USE_GNUTLS
++static void session_tls_done_cb		(SockInfo	*sock,
++					 gboolean	 success,
++					 gpointer	 data);
++#endif
+ 
+ static gboolean session_timeout_cb	(gpointer	 data);
+ 
+@@ -130,7 +136,8 @@
+ 		port = session->proxy_info->proxy_port;
+ 	}
+ 
+-#ifdef G_OS_UNIX
++	/* asynchronous on all platforms; on Windows name resolution and the
++	 * connect run in a worker thread (see socket.c) */
+ 	session->conn_id = sock_connect_async(server, port, session_connect_cb,
+ 					      session);
+ 	if (session->conn_id < 0) {
+@@ -142,21 +149,6 @@
+ 	}
+ 
+ 	return 0;
+-#else
+-	SockInfo *sock;
+-
+-	sock = sock_connect(server, port);
+-	if (sock == NULL) {
+-		g_warning("can't connect to server");
+-		session_close(session);
+-		if (session->connect_finished)
+-			session->connect_finished(session, FALSE);
+-		return -1;
+-	}
+-	sock->is_smtp = session->is_smtp;
+-
+-	return session_connect_cb(sock, session);
+-#endif
+ }
+ 
+ static gint session_connect_cb(SockInfo *sock, gpointer data)
+@@ -196,7 +188,11 @@
+ 
+ 	if (session->ssl_type == SSL_TUNNEL) {
+ 		sock_set_nonblocking_mode(sock, FALSE);
+-		if (!ssl_init_socket(sock)) {
++		/* handshake runs in a worker thread; session_tls_done_cb()
++		 * continues the connect from the main loop */
++		session->tls_handshake = ssl_init_socket_async(sock,
++						session_tls_done_cb, session);
++		if (session->tls_handshake == NULL) {
+ 			g_warning("can't initialize TLS");
+ 			log_error(LOG_PROTOCOL, _("TLS handshake failed\n"));
+ 			session->state = SESSION_ERROR;
+@@ -204,9 +200,36 @@
+ 				session->connect_finished(session, FALSE);
+ 			return -1;
+ 		}
++		return 0;
+ 	}
+ #endif
+ 
++	return session_connect_finish(session);
++}
++
++#ifdef USE_GNUTLS
++static void session_tls_done_cb(SockInfo *sock, gboolean success, gpointer data)
++{
++	Session *session = SESSION(data);
++
++	session->tls_handshake = NULL;
++
++	if (!success) {
++		g_warning("can't initialize TLS");
++		log_error(LOG_PROTOCOL, _("TLS handshake failed\n"));
++		session->state = SESSION_ERROR;
++		if (session->connect_finished)
++			session->connect_finished(session, FALSE);
++		return;
++	}
++	session_connect_finish(session);
++}
++#endif
++
++static gint session_connect_finish(Session *session)
++{
++	SockInfo *sock = session->sock;
++
+ 	/* we could have gotten a timeout while waiting for user input in 
+ 	 * an SSL certificate dialog */
+ 	if (session->state == SESSION_TIMEOUT) {
+@@ -372,12 +395,21 @@
+ {
+ 	cm_return_val_if_fail(session != NULL, -1);
+ 
+-#ifdef G_OS_UNIX
+ 	if (session->conn_id > 0) {
+ 		sock_connect_async_cancel(session->conn_id);
+ 		session->conn_id = 0;
+ 		debug_print("session (%p): connection cancelled\n", session);
+ 	}
++
++#ifdef USE_GNUTLS
++	if (session->tls_handshake) {
++		/* the handshake object now owns and closes the socket */
++		ssl_init_socket_async_cancel(session->tls_handshake);
++		session->tls_handshake = NULL;
++		session->sock = NULL;
++		session->state = SESSION_DISCONNECTED;
++		debug_print("session (%p): TLS handshake cancelled\n", session);
++	}
+ #endif
+ 
+ 	session_set_timeout(session, 0);
+@@ -411,13 +443,17 @@
+ 	if (nb_mode)
+ 		sock_set_nonblocking_mode(session->sock, FALSE);
+ 
++	session->sync_tls_busy = TRUE;
+ 	if (!ssl_init_socket(session->sock)) {
++		session->sync_tls_busy = FALSE;
+ 		g_warning("couldn't start STARTTLS session");
+ 		if (nb_mode)
+ 			sock_set_nonblocking_mode(session->sock, session->nonblocking);
+ 		return -1;
+ 	}
+ 
++	session->sync_tls_busy = FALSE;
++
+ 	if (0 < session->read_buf_len) {
+ 		g_warning("protocol violation: suffix data after STARTTLS detected");
+ 		if (nb_mode)
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/session.h b/src/common/session.h
+--- a/src/common/session.h	2022-05-06 12:11:03.000000000 +0200
++++ b/src/common/session.h	2026-12-07 18:09:25.673848800 +0100
+@@ -160,7 +160,12 @@
+ 	SSLType ssl_type;
+ 	gchar *gnutls_priority;
+ 	gboolean use_tls_sni;
++	/* pending asynchronous TLS handshake (SSLAsyncHandshake *) */
++	gpointer tls_handshake;
+ #endif
++	/* TRUE while session_start_tls() waits in a nested main loop; the
++	 * session must not be destroyed then */
++	gboolean sync_tls_busy;
+ };
+ 
+ void session_init		(Session	*session, 
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/socket.c b/src/common/socket.c
+--- a/src/common/socket.c	2026-02-16 11:02:04.000000000 +0100
++++ b/src/common/socket.c	2026-12-07 18:09:25.680333600 +0100
+@@ -23,6 +23,7 @@
+ 
+ #include <glib.h>
+ #include <glib/gi18n.h>
++#include <gio/gio.h>
+ 
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -200,6 +201,11 @@
+ 	return 0;
+ }
+ 
++guint sock_get_io_timeout(void)
++{
++	return io_timeout;
++}
++
+ gint sock_set_io_timeout(guint sec)
+ {
+ 	io_timeout = sec;
+@@ -699,6 +705,7 @@
+ 	g_list_free(addr_list);
+ }
+ 
++#ifndef G_OS_WIN32
+ /* asynchronous TCP connection */
+ 
+ static gboolean sock_connect_async_cb(GIOChannel *source,
+@@ -890,6 +897,256 @@
+ 	return 0;
+ }
+ 
++#else /* G_OS_WIN32 */
++
++/* asynchronous TCP connection, Windows implementation
++ *
++ * The POSIX variant above forks a resolver child and drives a non-blocking
++ * connect() through errno/EINPROGRESS, neither of which works on Windows
++ * (no fork, connect() reports WSAEWOULDBLOCK, and the old thread-based
++ * resolver could not be cancelled safely).  Here name resolution and the
++ * connect (with a real timeout) run in a GTask worker thread; the result is
++ * delivered back in the main context.  Nothing in the worker touches GTK,
++ * logging or other non thread-safe Claws state.
++ *
++ * Ownership: a job lives until its GTask completes.  Cancelling only flags
++ * it; the completion callback then closes the socket and frees the job
++ * without calling the user callback.
++ */
++
++typedef struct _W32ConnectJob {
++	gint id;
++	gchar *hostname;
++	gushort port;
++	guint timeout_secs;
++	SockConnectFunc func;
++	gpointer data;
++	GCancellable *cancellable;
++	gboolean cancelled;
++	/* results, written by the worker thread */
++	SOCKET sock;
++	gchar *canonical_name;
++	gchar *error;
++} W32ConnectJob;
++
++static GList *w32_connect_jobs = NULL;
++
++static void w32_connect_job_free(W32ConnectJob *job)
++{
++	if (job->sock != INVALID_SOCKET)
++		closesocket(job->sock);
++	g_object_unref(job->cancellable);
++	g_free(job->canonical_name);
++	g_free(job->error);
++	g_free(job->hostname);
++	g_free(job);
++}
++
++/* connect with timeout; polls the cancellable every 250 ms */
++static gint w32_connect_with_timeout(SOCKET s, const struct sockaddr *addr,
++				     gint addrlen, guint timeout_secs,
++				     GCancellable *cancellable, gint *wsa_err)
++{
++	u_long nb = 1;
++	gint64 deadline = g_get_monotonic_time() +
++		(gint64)(timeout_secs ? timeout_secs : 60) * G_USEC_PER_SEC;
++
++	*wsa_err = 0;
++	ioctlsocket(s, FIONBIO, &nb);
++
++	if (connect(s, addr, addrlen) == 0)
++		goto connected;
++
++	*wsa_err = WSAGetLastError();
++	if (*wsa_err != WSAEWOULDBLOCK && *wsa_err != WSAEINPROGRESS)
++		return -1;
++
++	while (TRUE) {
++		fd_set wfds, efds;
++		struct timeval tv = { 0, 250000 };
++		gint r;
++
++		if (g_cancellable_is_cancelled(cancellable)) {
++			*wsa_err = WSAEINTR;
++			return -1;
++		}
++		if (g_get_monotonic_time() > deadline) {
++			*wsa_err = WSAETIMEDOUT;
++			return -1;
++		}
++		FD_ZERO(&wfds);
++		FD_ZERO(&efds);
++		FD_SET(s, &wfds);
++		FD_SET(s, &efds);
++		r = select(0, NULL, &wfds, &efds, &tv);
++		if (r == SOCKET_ERROR) {
++			*wsa_err = WSAGetLastError();
++			return -1;
++		}
++		if (r == 0)
++			continue;
++		if (FD_ISSET(s, &efds)) {
++			gint val = 0, len = sizeof(val);
++			getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&val, &len);
++			*wsa_err = val ? val : WSAECONNREFUSED;
++			return -1;
++		}
++		if (FD_ISSET(s, &wfds))
++			break;
++	}
++
++connected:
++	nb = 0;		/* callers expect a blocking socket, like sock_connect() */
++	ioctlsocket(s, FIONBIO, &nb);
++	*wsa_err = 0;
++	return 0;
++}
++
++static void w32_connect_thread(GTask *task, gpointer source_object,
++			       gpointer task_data, GCancellable *cancellable)
++{
++	W32ConnectJob *job = task_data;
++	struct addrinfo hints, *res = NULL, *ai;
++	gchar port_str[6];
++	gint gai_err, wsa_err = 0;
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_flags = AI_CANONNAME | AI_ADDRCONFIG;
++#ifdef INET6
++	hints.ai_family = AF_UNSPEC;
++#else
++	hints.ai_family = AF_INET;
++#endif
++	hints.ai_socktype = SOCK_STREAM;
++	hints.ai_protocol = IPPROTO_TCP;
++	g_snprintf(port_str, sizeof(port_str), "%d", job->port);
++
++	gai_err = getaddrinfo(job->hostname, port_str, &hints, &res);
++	if (gai_err != 0) {
++		/* gai_strerror() is neither thread-safe nor UTF-8 on Windows */
++		gchar *msg = g_win32_error_message(gai_err);
++		job->error = g_strdup_printf(_("%s:%s: host lookup failed (%s).\n"),
++					     job->hostname, port_str, msg);
++		g_free(msg);
++		g_task_return_boolean(task, FALSE);
++		return;
++	}
++	if (res && res->ai_canonname)
++		job->canonical_name = g_strdup(res->ai_canonname);
++
++	for (ai = res; ai != NULL; ai = ai->ai_next) {
++		SOCKET s;
++#ifndef INET6
++		if (ai->ai_family == AF_INET6)
++			continue;
++#endif
++		if (g_cancellable_is_cancelled(cancellable))
++			break;
++		s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++		if (s == INVALID_SOCKET)
++			continue;
++		/* leave time for the next address (e.g. IPv4 after a dead
++		 * IPv6 route) before the session timeout hits */
++		if (w32_connect_with_timeout(s, ai->ai_addr, (gint)ai->ai_addrlen,
++					     ai->ai_next ? MIN(job->timeout_secs, 10)
++							 : job->timeout_secs,
++					     cancellable, &wsa_err) == 0) {
++			job->sock = s;
++			break;
++		}
++		closesocket(s);
++	}
++	freeaddrinfo(res);
++
++	if (job->sock == INVALID_SOCKET && job->error == NULL) {
++		gchar *msg = wsa_err ? g_win32_error_message(wsa_err)
++				     : g_strdup(_("no usable address"));
++		job->error = g_strdup_printf(_("%s:%d: connection failed (%s).\n"),
++					     job->hostname, job->port, msg);
++		g_free(msg);
++	}
++	g_task_return_boolean(task, job->sock != INVALID_SOCKET);
++}
++
++static void w32_connect_done(GObject *source_object, GAsyncResult *result,
++			     gpointer user_data)
++{
++	W32ConnectJob *job = g_task_get_task_data(G_TASK(result));
++	SockInfo *sockinfo = NULL;
++
++	w32_connect_jobs = g_list_remove(w32_connect_jobs, job);
++
++	if (job->cancelled) {
++		debug_print("sock_connect_async: job %d cancelled\n", job->id);
++		return;	/* job freed with the task */
++	}
++
++	if (job->sock != INVALID_SOCKET) {
++		sockinfo = g_new0(SockInfo, 1);
++		sockinfo->sock = (gint)job->sock;
++		sockinfo->sock_ch = g_io_channel_win32_new_socket((gint)job->sock);
++		sockinfo->hostname = g_strdup(job->hostname);
++		sockinfo->port = job->port;
++		sockinfo->state = CONN_ESTABLISHED;
++		sockinfo->canonical_name = job->canonical_name;
++		job->canonical_name = NULL;
++		job->sock = INVALID_SOCKET;	/* now owned by sockinfo */
++	} else if (job->error) {
++		log_error(LOG_PROTOCOL, "%s", job->error);
++	}
++
++	job->func(sockinfo, job->data);
++}
++
++gint sock_connect_async(const gchar *hostname, gushort port,
++			SockConnectFunc func, gpointer data)
++{
++	static gint id = 1;
++	W32ConnectJob *job;
++	GTask *task;
++
++	job = g_new0(W32ConnectJob, 1);
++	job->id = id++;
++	job->hostname = g_strdup(hostname);
++	job->port = port;
++	job->timeout_secs = io_timeout;
++	job->func = func;
++	job->data = data;
++	job->sock = INVALID_SOCKET;
++	job->cancellable = g_cancellable_new();
++
++	w32_connect_jobs = g_list_append(w32_connect_jobs, job);
++
++	task = g_task_new(NULL, job->cancellable, w32_connect_done, NULL);
++	g_task_set_task_data(task, job, (GDestroyNotify)w32_connect_job_free);
++	/* report our own result even if cancelled; w32_connect_done()
++	 * checks job->cancelled itself */
++	g_task_set_check_cancellable(task, FALSE);
++	g_task_run_in_thread(task, w32_connect_thread);
++	g_object_unref(task);
++
++	return job->id;
++}
++
++gint sock_connect_async_cancel(gint id)
++{
++	GList *cur;
++
++	for (cur = w32_connect_jobs; cur != NULL; cur = cur->next) {
++		W32ConnectJob *job = cur->data;
++		if (job->id == id) {
++			job->cancelled = TRUE;
++			g_cancellable_cancel(job->cancellable);
++			w32_connect_jobs = g_list_delete_link(w32_connect_jobs, cur);
++			return 0;
++		}
++	}
++	/* already completed: nothing to do */
++	return -1;
++}
++
++#endif /* G_OS_WIN32 */
++
+ /* asynchronous DNS lookup */
+ 
+ static gboolean sock_get_address_info_async_cb(GIOChannel *source,
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/socket.h b/src/common/socket.h
+--- a/src/common/socket.h	2025-11-19 19:03:20.000000000 +0100
++++ b/src/common/socket.h	2026-12-07 16:29:05.135343300 +0100
+@@ -83,6 +83,7 @@
+ gint sock_cleanup			(void);
+ 
+ gint sock_set_io_timeout		(guint sec);
++guint sock_get_io_timeout		(void);
+ 
+ gint sock_set_nonblocking_mode		(SockInfo *sock, gboolean nonblock);
+ gboolean sock_is_nonblocking_mode	(SockInfo *sock);
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/ssl.c b/src/common/ssl.c
+--- a/src/common/ssl.c	2026-02-16 12:12:40.000000000 +0100
++++ b/src/common/ssl.c	2026-12-07 18:09:25.677354500 +0100
+@@ -29,6 +29,13 @@
+ #include <glib.h>
+ #include <glib/gi18n.h>
+ #include <errno.h>
++#include <string.h>
++#ifdef G_OS_WIN32
++#  include <winsock2.h>
++#else
++#  include <sys/socket.h>
++#  include <sys/time.h>
++#endif
+ #include <pthread.h>
+ 
+ #include "claws.h"
+@@ -191,73 +198,91 @@
+ 	gnutls_global_deinit();
+ }
+ 
+-#ifdef USE_PTHREAD
+-static void *SSL_connect_thread(void *data)
++/* TLS handshake
++ *
++ * gnutls_handshake() runs blocking in a worker thread.  The socket gets
++ * SO_RCVTIMEO/SO_SNDTIMEO and the retry loop a deadline, so a stalled
++ * server (e.g. one that accepts TCP but never answers the ClientHello)
++ * makes the handshake fail after io_timeout instead of hanging; the thread
++ * therefore always terminates and is joined -- no pthread_cancel(), which
++ * could leave gnutls/winpthreads state corrupted.
++ */
++typedef struct _SSLHandshake {
++	gnutls_session_t session;
++	gnutls_certificate_credentials_t xcred;
++	SockInfo *sockinfo;
++	guint timeout_secs;
++	gint result;
++	gint done;		/* atomic */
++	gint cancelled;		/* atomic */
++	GThread *thread;
++} SSLHandshake;
++
++static void ssl_set_socket_timeouts(SockInfo *sockinfo, guint secs)
+ {
+-	thread_data *td = (thread_data *)data;
+-	int result = -1;
++#ifdef G_OS_WIN32
++	DWORD ms = secs * 1000;
++	setsockopt(sockinfo->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof(ms));
++	setsockopt(sockinfo->sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof(ms));
++#else
++	struct timeval tv;
++	tv.tv_sec = secs;
++	tv.tv_usec = 0;
++	setsockopt(sockinfo->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	setsockopt(sockinfo->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++#endif
++}
+ 
+-	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+-	pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
++static gint ssl_handshake_run(SSLHandshake *hs)
++{
++	gint64 deadline = g_get_monotonic_time() +
++		(gint64)hs->timeout_secs * G_USEC_PER_SEC;
++	gint result;
+ 
+ 	do {
+-		result = gnutls_handshake(td->ssl);
++		if (g_atomic_int_get(&hs->cancelled))
++			return GNUTLS_E_INTERRUPTED;
++		result = gnutls_handshake(hs->session);
++		if (result >= 0)
++			break;
++		if (g_get_monotonic_time() > deadline) {
++			result = GNUTLS_E_TIMEDOUT;
++			break;
++		}
++		if (result == GNUTLS_E_AGAIN) {
++			/* non-blocking socket (STARTTLS with an active watch on
++			 * Windows): wait for readiness instead of spinning; the
++			 * short timeout also lets cancellation take effect */
++			fd_set fds;
++			struct timeval tv;
++
++			tv.tv_sec = 0;
++			tv.tv_usec = 250000;
++			FD_ZERO(&fds);
++			FD_SET(hs->sockinfo->sock, &fds);
++			if (gnutls_record_get_direction(hs->session))
++				select(hs->sockinfo->sock + 1, NULL, &fds, NULL, &tv);
++			else
++				select(hs->sockinfo->sock + 1, &fds, NULL, NULL, &tv);
++		}
+ 	} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
+ 
+-	td->done = TRUE; /* let the caller thread join() */
+-	return GINT_TO_POINTER(result);
++	return result;
+ }
+-#endif
+ 
+-static gint SSL_connect_nb(gnutls_session_t ssl)
++static gpointer ssl_handshake_thread(gpointer data)
+ {
+-	int result;
+-#ifdef USE_PTHREAD
+-	thread_data *td = g_new0(thread_data, 1);
+-	pthread_t pt;
+-	void *res = NULL;
+-	time_t start_time = time(NULL);
+-	gboolean killed = FALSE;
+-	
+-	td->ssl  = ssl;
+-	td->done = FALSE;
+-	
+-	/* try to create a thread to initialize the SSL connection,
+-	 * fallback to blocking method in case of problem 
+-	 */
+-	if (pthread_create(&pt, NULL, SSL_connect_thread, td) != 0) {
+-		do {
+-			result = gnutls_handshake(td->ssl);
+-		} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
+-		return result;
+-	}
+-	debug_print("waiting for SSL_connect thread...\n");
+-	while(!td->done) {
+-		/* don't let the interface freeze while waiting */
+-		claws_do_idle();
+-		if (time(NULL) - start_time > 30) {
+-			pthread_cancel(pt);
+-			td->done = TRUE;
+-			killed = TRUE;
+-		}
+-	}
++	SSLHandshake *hs = (SSLHandshake *)data;
+ 
+-	/* get the thread's return value and clean its resources */
+-	pthread_join(pt, &res);
+-	g_free(td);
+-	
+-	if (killed) {
+-		res = GINT_TO_POINTER(-1);
+-	}
+-	debug_print("SSL_connect thread returned %d\n", 
+-			GPOINTER_TO_INT(res));
+-	
+-	return GPOINTER_TO_INT(res);
+-#else /* USE_PTHREAD */
+-	do {
+-		result = gnutls_handshake(ssl);
+-	} while (result == GNUTLS_E_AGAIN || result == GNUTLS_E_INTERRUPTED);
+-#endif
++	hs->result = ssl_handshake_run(hs);
++	g_atomic_int_set(&hs->done, 1);
++	return NULL;
++}
++
++static guint ssl_handshake_timeout(void)
++{
++	guint t = sock_get_io_timeout();
++	return t > 0 ? t : 60;
+ }
+ 
+ gnutls_x509_crt_t *ssl_get_certificate_chain(gnutls_session_t session, unsigned int *list_len)
+@@ -308,20 +333,22 @@
+ 	return certs;
+ }
+ 
+-gboolean ssl_init_socket(SockInfo *sockinfo)
++/* Prepares a gnutls session on an already connected socket. */
++static gboolean ssl_socket_setup(SockInfo *sockinfo, gnutls_session_t *out_session,
++				 gnutls_certificate_credentials_t *out_xcred)
+ {
+-	gnutls_session_t session;
+-	int r;
+-	unsigned int i, cert_list_length;
+-	gnutls_x509_crt_t *certs = NULL;
++	gnutls_session_t session = NULL;
+ 	gnutls_certificate_credentials_t xcred;
++	int r;
+ 
+ 	if (gnutls_certificate_allocate_credentials (&xcred) != 0)
+ 		return FALSE;
+ 
+ 	r = gnutls_init(&session, GNUTLS_CLIENT);
+-	if (session == NULL || r != 0)
++	if (session == NULL || r != 0) {
++		gnutls_certificate_free_credentials(xcred);
+ 		return FALSE;
++	}
+ 
+ 	if (sockinfo->gnutls_priority && strlen(sockinfo->gnutls_priority)) {
+ 		r = gnutls_priority_set_direct(session, sockinfo->gnutls_priority, NULL);
+@@ -354,7 +381,7 @@
+ 		r = gnutls_certificate_set_x509_trust_file(xcred, claws_ssl_get_cert_file(),  GNUTLS_X509_FMT_PEM);
+ 		if (r < 0)
+ 			g_warning("can't read SSL_CERT_FILE '%s': %s",
+-				claws_ssl_get_cert_file(), 
++				claws_ssl_get_cert_file(),
+ 				gnutls_strerror(r));
+ 	} else {
+ 		debug_print("Can't find SSL ca-certificates file\n");
+@@ -367,12 +394,19 @@
+ 	debug_print("setting certificate callback function\n");
+ 	gnutls_certificate_set_retrieve_function2(xcred, gnutls_cert_cb);
+ 
+-	if ((r = SSL_connect_nb(session)) < 0) {
+-		g_warning("TLS connection failed (%s)", gnutls_strerror(r));
+-		gnutls_certificate_free_credentials(xcred);
+-		gnutls_deinit(session);
+-		return FALSE;
+-	}
++	*out_session = session;
++	*out_xcred = xcred;
++	return TRUE;
++}
++
++/* After a successful handshake: verify the server certificate chain (may
++ * show a dialog, so main thread only) and attach the session to the socket.
++ * Frees session and credentials on failure. */
++static gboolean ssl_socket_finish(SockInfo *sockinfo, gnutls_session_t session,
++				  gnutls_certificate_credentials_t xcred)
++{
++	unsigned int i, cert_list_length;
++	gnutls_x509_crt_t *certs = NULL;
+ 
+ 	/* Get server's certificate (note: beware of dynamic allocation) */
+ 	certs = ssl_get_certificate_chain(session, &cert_list_length);
+@@ -402,6 +436,168 @@
+ 	return TRUE;
+ }
+ 
++/* Synchronous variant (STARTTLS, OAuth2): the handshake runs in a thread
++ * while the GUI keeps being serviced. */
++gboolean ssl_init_socket(SockInfo *sockinfo)
++{
++	SSLHandshake hs;
++	int r;
++
++	memset(&hs, 0, sizeof(hs));
++	if (!ssl_socket_setup(sockinfo, &hs.session, &hs.xcred))
++		return FALSE;
++
++	hs.sockinfo = sockinfo;
++	hs.timeout_secs = ssl_handshake_timeout();
++	ssl_set_socket_timeouts(sockinfo, hs.timeout_secs);
++
++	hs.thread = g_thread_try_new("ssl-handshake", ssl_handshake_thread, &hs, NULL);
++	if (hs.thread == NULL) {
++		hs.result = ssl_handshake_run(&hs);
++	} else {
++		debug_print("waiting for TLS handshake thread...\n");
++		while (!g_atomic_int_get(&hs.done))
++			claws_do_idle();	/* keep the GUI alive */
++		g_thread_join(hs.thread);
++	}
++	ssl_set_socket_timeouts(sockinfo, 0);
++	r = hs.result;
++	debug_print("TLS handshake returned %d\n", r);
++
++	if (r < 0) {
++		g_warning("TLS connection failed (%s)", gnutls_strerror(r));
++		gnutls_certificate_free_credentials(hs.xcred);
++		gnutls_deinit(hs.session);
++		return FALSE;
++	}
++
++	return ssl_socket_finish(sockinfo, hs.session, hs.xcred);
++}
++
++/* Asynchronous variant: returns at once, calls func(sockinfo, success, data)
++ * from the main loop when done.  After ssl_init_socket_async_cancel() the
++ * handshake object owns (and eventually closes) sockinfo, and func is not
++ * called. */
++struct _SSLAsyncHandshake {
++	SSLHandshake hs;
++	SSLInitDoneFunc func;
++	gpointer data;
++	gboolean finishing;
++	guint idle_id;
++};
++
++static void ssl_async_free(SSLAsyncHandshake *ah, gboolean close_sock)
++{
++	if (ah->hs.session) {
++		gnutls_certificate_free_credentials(ah->hs.xcred);
++		gnutls_deinit(ah->hs.session);
++	}
++	if (close_sock)
++		sock_close(ah->hs.sockinfo, TRUE);
++	g_free(ah);
++}
++
++static gboolean ssl_async_poll(gpointer data)
++{
++	SSLAsyncHandshake *ah = (SSLAsyncHandshake *)data;
++	SockInfo *sockinfo = ah->hs.sockinfo;
++	gnutls_session_t session;
++	gnutls_certificate_credentials_t xcred;
++	gboolean ok;
++
++	if (!g_atomic_int_get(&ah->hs.done))
++		return G_SOURCE_CONTINUE;
++
++	ah->idle_id = 0;
++	g_thread_join(ah->hs.thread);
++	ah->hs.thread = NULL;
++
++	if (g_atomic_int_get(&ah->hs.cancelled)) {
++		debug_print("TLS handshake cancelled\n");
++		ssl_async_free(ah, TRUE);
++		return G_SOURCE_REMOVE;
++	}
++
++	ssl_set_socket_timeouts(sockinfo, 0);
++	debug_print("TLS handshake returned %d\n", ah->hs.result);
++
++	if (ah->hs.result < 0) {
++		SSLInitDoneFunc func = ah->func;
++		gpointer fdata = ah->data;
++
++		g_warning("TLS connection failed (%s)", gnutls_strerror(ah->hs.result));
++		ssl_async_free(ah, FALSE);	/* frees session, keeps socket */
++		func(sockinfo, FALSE, fdata);
++		return G_SOURCE_REMOVE;
++	}
++
++	/* hand session over to ssl_socket_finish, which frees it on failure */
++	session = ah->hs.session;
++	xcred = ah->hs.xcred;
++	ah->hs.session = NULL;
++	ah->finishing = TRUE;
++	ok = ssl_socket_finish(sockinfo, session, xcred);	/* may run a dialog */
++	ah->finishing = FALSE;
++
++	if (g_atomic_int_get(&ah->hs.cancelled)) {
++		/* cancelled while the certificate dialog was up */
++		ssl_async_free(ah, TRUE);	/* sock_close frees sockinfo->ssl */
++		return G_SOURCE_REMOVE;
++	}
++
++	{
++		SSLInitDoneFunc func = ah->func;
++		gpointer fdata = ah->data;
++		g_free(ah);
++		func(sockinfo, ok, fdata);
++	}
++	return G_SOURCE_REMOVE;
++}
++
++SSLAsyncHandshake *ssl_init_socket_async(SockInfo *sockinfo,
++					 SSLInitDoneFunc func, gpointer data)
++{
++	SSLAsyncHandshake *ah = g_new0(SSLAsyncHandshake, 1);
++
++	ah->func = func;
++	ah->data = data;
++	ah->hs.sockinfo = sockinfo;
++	ah->hs.timeout_secs = ssl_handshake_timeout();
++
++	if (!ssl_socket_setup(sockinfo, &ah->hs.session, &ah->hs.xcred)) {
++		g_free(ah);
++		return NULL;
++	}
++	ssl_set_socket_timeouts(sockinfo, ah->hs.timeout_secs);
++
++	ah->hs.thread = g_thread_try_new("ssl-handshake", ssl_handshake_thread,
++					 &ah->hs, NULL);
++	if (ah->hs.thread == NULL) {
++		ssl_set_socket_timeouts(sockinfo, 0);
++		ssl_async_free(ah, FALSE);
++		return NULL;
++	}
++	/* 50 ms polling of an atomic flag; cheap and avoids cross-thread
++	 * main-context wakeups racing with cancellation */
++	ah->idle_id = g_timeout_add(50, ssl_async_poll, ah);
++	return ah;
++}
++
++void ssl_init_socket_async_cancel(SSLAsyncHandshake *ah)
++{
++	if (ah == NULL)
++		return;
++	g_atomic_int_set(&ah->hs.cancelled, 1);
++	if (!ah->finishing) {
++		/* unblock recv()/send() in the worker */
++#ifdef G_OS_WIN32
++		shutdown(ah->hs.sockinfo->sock, SD_BOTH);
++#else
++		shutdown(ah->hs.sockinfo->sock, SHUT_RDWR);
++#endif
++	}
++}
++
+ void ssl_done_socket(SockInfo *sockinfo)
+ {
+ 	if (sockinfo && sockinfo->ssl) {
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/ssl.h b/src/common/ssl.h
+--- a/src/common/ssl.h	2025-11-19 19:03:06.000000000 +0100
++++ b/src/common/ssl.h	2026-12-07 16:29:05.133344800 +0100
+@@ -42,6 +42,15 @@
+ void ssl_init				(void);
+ void ssl_done				(void);
+ gboolean ssl_init_socket		(SockInfo	*sockinfo);
++
++typedef struct _SSLAsyncHandshake SSLAsyncHandshake;
++typedef void (*SSLInitDoneFunc)		(SockInfo	*sockinfo,
++					 gboolean	 success,
++					 gpointer	 data);
++SSLAsyncHandshake *ssl_init_socket_async	(SockInfo	*sockinfo,
++					 SSLInitDoneFunc func,
++					 gpointer	 data);
++void ssl_init_socket_async_cancel	(SSLAsyncHandshake *handshake);
+ void ssl_done_socket			(SockInfo	*sockinfo);
+ 
+ typedef struct _SSLClientCertHookData SSLClientCertHookData;
+diff -ruN -x '*.orig' -x '*.rej' a/src/common/utils.c b/src/common/utils.c
+--- a/src/common/utils.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/common/utils.c	2026-12-08 12:37:39.050092500 +0100
+@@ -2755,6 +2755,49 @@
+ }
+ #endif
+ 
++#ifdef G_OS_WIN32
++/* Links come from mail bodies, HTML parts, PDFs and invitations, i.e. from
++ * the sender.  ShellExecute() hands any scheme to its registered handler:
++ * file://\\host\share (leaks the NTLM hash, runs remote files), search-ms:,
++ * ms-msdt: and friends.  Only plain web/mail links are opened, plus local
++ * HTML files (address book export). */
++static gboolean w32_open_uri_allowed(const gchar *uri)
++{
++	/* what textview.c turns into links, minus gopher */
++	static const gchar *schemes[] = { "http:", "https:", "ftp:", "ftps:",
++		"sftp:", "webcal:", "webcals:", "mailto:", NULL };
++	const gchar *p;
++	gint i;
++
++	if (uri == NULL)
++		return FALSE;
++	while (g_ascii_isspace(*uri))
++		uri++;
++	for (p = uri; *p; p++)
++		if ((guchar)*p < 0x20 || *p == 0x7f)
++			return FALSE;	/* no control characters */
++
++	for (i = 0; schemes[i] != NULL; i++)
++		if (g_ascii_strncasecmp(uri, schemes[i], strlen(schemes[i])) == 0)
++			return TRUE;
++
++	if (g_ascii_strncasecmp(uri, "file:", 5) == 0) {
++		gchar *host = NULL;
++		gchar *path = g_filename_from_uri(uri, &host, NULL);
++		gchar *lower = path ? g_ascii_strdown(path, -1) : NULL;
++		gboolean ok = path != NULL && host == NULL &&
++			g_ascii_isalpha(path[0]) && path[1] == ':' &&
++			(g_str_has_suffix(lower, ".html") ||
++			 g_str_has_suffix(lower, ".htm"));
++		g_free(lower);
++		g_free(path);
++		g_free(host);
++		return ok;
++	}
++	return FALSE;
++}
++#endif
++
+ gint open_uri(const gchar *uri, const gchar *cmdline)
+ {
+ 
+@@ -2790,7 +2833,22 @@
+ 
+ 	execute_command_line(buf, TRUE, NULL);
+ #else
+-	ShellExecute(NULL, "open", uri, NULL, NULL, SW_SHOW);
++	if (!w32_open_uri_allowed(uri)) {
++		g_warning("refusing to open URI: %s", uri ? uri : "(null)");
++		return -1;
++	} else {
++		gunichar2 *uri16;
++
++		while (g_ascii_isspace(*uri))
++			uri++;
++		uri16 = g_utf8_to_utf16(uri, -1, NULL, NULL, NULL);
++		if (uri16 == NULL)
++			return -1;
++		/* wide variant: UTF-8 links with non-ASCII characters used to
++		 * arrive garbled through the ANSI ShellExecute */
++		ShellExecuteW(NULL, L"open", (LPCWSTR)uri16, NULL, NULL, SW_SHOW);
++		g_free(uri16);
++	}
+ #endif
+ 	return 0;
+ }
+diff -ruN -x '*.orig' -x '*.rej' a/src/gtk/about.c b/src/gtk/about.c
+--- a/src/gtk/about.c	2026-08-26 10:19:20.000000000 +0200
++++ b/src/gtk/about.c	2026-12-08 18:50:12.667821000 +0100
+@@ -686,6 +686,114 @@
+ 	return scrolledwin;
+ }
+ 
++
++/* "This version": information about this modified Windows build */
++static GtkWidget *about_create_child_page_this_version(void)
++{
++	GtkWidget *scrolledwin, *text;
++	GtkTextBuffer *buffer;
++	GtkTextIter iter;
++	gchar *hdr;
++
++	scrolledwin = gtk_scrolled_window_new(NULL, NULL);
++	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolledwin),
++			GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
++	gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scrolledwin),
++			GTK_SHADOW_IN);
++	text = gtk_text_view_new();
++	gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
++	gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD);
++	gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text), FALSE);
++	gtk_container_add(GTK_CONTAINER(scrolledwin), text);
++	buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text));
++	gtk_text_buffer_get_iter_at_offset(buffer, &iter, 0);
++
++	hdr = g_strdup_printf(_(
++		"Claws Mail %s – modified Windows build\n"
++		"Built: %s, GCC %s, GTK %d.%d.%d, GLib %d.%d.%d (MSYS2 UCRT64)\n"
++		"Made with AI assistance (\"vibecoded\" with Claude), based on the "
++		"official 4.4.1 source code.\n"
++		"\n"),
++		VERSION, __DATE__, __VERSION__,
++		gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
++		glib_major_version, glib_minor_version, glib_micro_version);
++	gtk_text_buffer_insert(buffer, &iter, hdr, -1);
++	g_free(hdr);
++
++	gtk_text_buffer_insert(buffer, &iter, _(
++		"NEW\n"
++		"• Mail is fetched in the background, the program stays usable.\n"
++		"• POP3 accounts are checked in parallel (default: 4 at a time, at most "
++		"2 per server).\n"
++		"• Servers that repeatedly fail are skipped by the automatic check for "
++		"30 minutes.\n"
++		"• Fetch errors no longer open windows: the envelope in the tray icon "
++		"turns light red and blinks until the problem report (tray icon context "
++		"menu) is shown, the log window is opened or the icon is clicked.\n"
++		"• The automatic check never asks for passwords in a modal dialog.\n"
++		"• Native Windows tray icon with a fixed identity (Windows 11 remembers "
++		"\"always show\"); icons: closed envelope / open envelope with letter, "
++		"blinking on new mail, native context menu, a click toggles the window "
++		"like the taskbar.\n"
++		"• The taskbar icon shows the same mail state.\n"
++		"• Header pane: Date next to the Subject; \"Delivered to:\" next to To: "
++		"shows the real delivery address set by the receiving server "
++		"(Envelope-To / Delivered-To) – exposes Bcc spam with a fake To:. The "
++		"right edge of Date and \"Delivered to:\" is aligned with the message "
++		"text window.\n"
++		"• Header pane: double-click on From/To/Subject/Date/Delivered to "
++		"selects the whole field and copies it; Ctrl+C copies a selection in the "
++		"header pane.\n"
++		"\n"), -1);
++	gtk_text_buffer_insert(buffer, &iter, _(
++		"BUG FIXES\n"
++		"• Connecting on Windows blocked the user interface (synchronous "
++		"DNS/connect, no timeout).\n"
++		"• TLS handshake: busy-wait loop and pthread_cancel replaced; real "
++		"timeout.\n"
++		"• Socket leak: failed connections left sockets open (hang on exit).\n"
++		"• STARTTLS: possible crash on abort, 100 % CPU while waiting.\n"
++		"• Memory leak in the folder scan (MH), needless full scans after every "
++		"delivery.\n"
++		"• Cache files are replaced atomically; write errors are detected.\n"
++		"• Quitting during a fetch filters and saves cleanly.\n"
++		"• Plugins of another Claws installation (shared configuration) are "
++		"replaced by this build's own; plugin paths are case-insensitive.\n"
++		"• Message list: column headers cut off after horizontal scrolling "
++		"(\"Fro\" instead of \"From\"); resizing a column in a non-maximized "
++		"window jumped to the right (mouse position in screen instead of list "
++		"coordinates).\n"
++		"• The spell checker did not find its dictionaries (enchant path).\n"
++		"• The mouse stayed captured after moving the window during a fetch.\n"
++		"• Ctrl+C in the message text did nothing after a background fetch had "
++		"refreshed the folder, and in a separate message window it copied from "
++		"the main window; the text view now copies its own selection.\n"
++		"• memmem() was missing on Windows (4.4.1 did not build).\n"
++		"\n"), -1);
++	gtk_text_buffer_insert(buffer, &iter, _(
++		"SECURITY\n"
++		"• On Windows, links from mails, HTML, PDF and invitations are only "
++		"opened for http(s), ftp(s), sftp, webcal(s) and mailto (before: any "
++		"scheme – file://\\\\server\\… leaked the Windows login hash, "
++		"search-ms:, ms-msdt: and others started programs); Unicode links arrive "
++		"unaltered.\n"
++		"• POP3: a negative or empty LAST reply from a server caused a memory "
++		"access outside the buffer.\n"
++		"\n"), -1);
++	gtk_text_buffer_insert(buffer, &iter, _(
++		"SETTINGS (in clawsrc, section [Common])\n"
++		"inc_max_parallel=4, inc_max_per_host=2, inc_host_fail_threshold=2, "
++		"inc_host_backoff_mins=30, inc_error_popup=0\n"
++		"Environment variable CLAWS_LOCK_PORT: own instance next to a running "
++		"one (e.g. for tests).\n"
++		"Language: follows the Windows display language; set LANG=en_US or "
++		"LANG=de_DE in the start script before claws-mail.exe to override it. "
++		"German header and column names: Configuration > Preferences > Other > "
++		"Miscellaneous > \"Translate header names\".\n"), -1);
++
++	return scrolledwin;
++}
++
+ static GtkWidget *about_create_child_page_session_stats(void)
+ {
+ 	GtkWidget *scrolledwin;
+@@ -913,6 +1021,7 @@
+ 	}
+ 
+ 	notebook_append_page(notebook, about_create_child_page_session_stats(), _("_Statistics"));
++	notebook_append_page(notebook, about_create_child_page_this_version(), "_Build");
+ 
+ 	gtk_widget_set_hexpand(notebook, TRUE);
+ 	gtk_widget_set_vexpand(notebook, TRUE);
+diff -ruN -x '*.orig' -x '*.rej' a/src/gtk/gtkaspell.c b/src/gtk/gtkaspell.c
+--- a/src/gtk/gtkaspell.c	2026-02-16 11:00:48.000000000 +0100
++++ b/src/gtk/gtkaspell.c	2026-12-07 22:57:38.995904100 +0100
+@@ -59,6 +59,31 @@
+ #include "gtk/gtkutils.h"
+ #include "gtk/combobox.h"
+ 
++#ifdef G_OS_WIN32
++/* enchant >= 2.x finds its modules and dictionaries relative to a "bin"
++ * directory; in the portable Claws folder (DLLs next to claws-mail.exe)
++ * that fails ("dictionary could not be initialised").  Tell enchant that
++ * our own folder is its prefix: lib/enchant-2, share/enchant-2,
++ * share/hunspell. */
++static void gtkaspell_enchant_prefix(void)
++{
++	static gboolean done = FALSE;
++
++	if (done)
++		return;
++	done = TRUE;
++	{
++		gchar *dir = g_win32_get_package_installation_directory_of_module(NULL);
++		if (dir) {
++			enchant_set_prefix_dir(dir);
++			g_free(dir);
++		}
++	}
++}
++#else
++#define gtkaspell_enchant_prefix() do {} while (0)
++#endif
++
+ #define ASPELL_FASTMODE       1
+ #define ASPELL_NORMALMODE     2
+ #define ASPELL_BADSPELLERMODE 3
+@@ -693,6 +718,7 @@
+ 	
+ 	gtkaspeller->dictionary = dict;
+ 
++	gtkaspell_enchant_prefix();
+ 	broker = enchant_broker_init();
+ 
+ 	if (!broker) {
+@@ -1598,6 +1624,7 @@
+ 				gtkaspellcheckers->dictionary_list);
+ 	list = NULL;
+ 
++	gtkaspell_enchant_prefix();
+ 	broker = enchant_broker_init();
+ 
+ 	enchant_broker_list_dicts(broker, list_dict_cb, &list);
+diff -ruN -x '*.orig' -x '*.rej' a/src/gtk/gtkcmclist.c b/src/gtk/gtkcmclist.c
+--- a/src/gtk/gtkcmclist.c	2026-01-14 13:21:46.000000000 +0100
++++ b/src/gtk/gtkcmclist.c	2026-12-08 12:12:25.922909300 +0100
+@@ -5266,10 +5266,14 @@
+ 		GdkDisplay *display;
+ 		GdkSeat *seat;
+ 
++		/* relative to the list window like GtkCList's
++		 * gdk_window_get_pointer(clist_window); screen coordinates made
++		 * a column resize in a non-maximized window autoscroll to the
++		 * right (and broke vertical drag-autoscroll) */
+ 		display = gdk_window_get_display(event->window);
+ 		seat = gdk_display_get_default_seat(display);
+-		gdk_device_get_position(gdk_seat_get_pointer(seat),
+-				NULL, &x, &y);
++		gdk_window_get_device_position(clist->clist_window,
++				gdk_seat_get_pointer(seat), &x, &y, NULL);
+     }
+   else
+     {
+@@ -6229,16 +6233,19 @@
+ 
+   dx = -value - clist->hoffset;
+ 
+-  if (gtk_widget_get_realized (GTK_WIDGET(clist)))
+-    gdk_window_scroll (clist->title_window, dx, 0);
+-
+-  /* adjust the column button's allocations */
+-  for (i = 0; i < clist->columns; i++)
+-    if (clist->column[i].button)
+-      adjust_allocation (clist->column[i].button, dx);
+-
+   clist->hoffset = -value;
+ 
++  /* Re-allocate the title buttons (including their labels) at the new
++   * offset.  Only shifting the buttons' allocations (adjust_allocation)
++   * left the GTK3 labels at their old place, clipped by the moved button:
++   * after horizontal scrolling the titles read "Fro" instead of "From". */
++  if (gtk_widget_get_realized (GTK_WIDGET(clist)))
++    {
++      size_allocate_title_buttons (clist);
++      gdk_window_invalidate_rect (clist->title_window, NULL, TRUE);
++    }
++  (void)i;
++
+   cr = gdk_cairo_create(clist->clist_window);
+   cairo_dash_from_add_mode(clist, cr);
+   cairo_set_line_width(cr, 1.0);
+diff -ruN -x '*.orig' -x '*.rej' a/src/gtk/gtkutils.c b/src/gtk/gtkutils.c
+--- a/src/gtk/gtkutils.c	2026-11-28 19:08:48.000000000 +0100
++++ b/src/gtk/gtkutils.c	2026-12-07 23:27:27.717993200 +0100
+@@ -2632,3 +2632,94 @@
+ 	gtk_css_provider_load_from_data(css, rule->str, -1, NULL);
+ 	g_string_free(rule, TRUE);
+ }
++
++#ifdef G_OS_WIN32
++#include <windows.h>
++
++static HHOOK gtkut_w32_modal_hook = NULL;
++static gint gtkut_w32_modal_depth = 0;
++
++static LRESULT CALLBACK gtkut_w32_modal_hook_proc(int code, WPARAM wp, LPARAM lp)
++{
++	if (code >= 0) {
++		const CWPSTRUCT *cwp = (const CWPSTRUCT *)lp;
++
++		switch (cwp->message) {
++		case WM_ENTERSIZEMOVE:
++		case WM_ENTERMENULOOP:
++			gtkut_w32_modal_depth++;
++			break;
++		case WM_EXITSIZEMOVE:
++		case WM_EXITMENULOOP:
++			if (gtkut_w32_modal_depth > 0)
++				gtkut_w32_modal_depth--;
++			break;
++		}
++	}
++	return CallNextHookEx(gtkut_w32_modal_hook, code, wp, lp);
++}
++
++/* Safety net: a lost mouse-button-up can leave a GTK/GDK pointer grab
++ * (SetCapture) active.  Then every click goes to Claws and is ignored, the
++ * taskbar is unreachable and only Alt-Tab helps.  If we hold the capture
++ * for 2 s while no mouse button is down and no menu/popup has the grab,
++ * release it. */
++static gboolean gtkut_w32_capture_watchdog(gpointer data)
++{
++	static gint stuck = 0;
++	HWND cap = GetCapture();
++	GtkWidget *grab;
++
++	if (cap == NULL ||
++	    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
++	    (GetAsyncKeyState(VK_RBUTTON) & 0x8000) ||
++	    (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
++		stuck = 0;
++		return G_SOURCE_CONTINUE;
++	}
++	grab = gtk_grab_get_current();
++	if (grab != NULL) {
++		GtkWidget *top = gtk_widget_get_toplevel(grab);
++		if (GTK_IS_MENU_SHELL(grab) || GTK_IS_MENU(grab) ||
++		    (GTK_IS_WINDOW(top) &&
++		     gtk_window_get_window_type(GTK_WINDOW(top)) == GTK_WINDOW_POPUP)) {
++			stuck = 0;	/* an open menu/popup legitimately grabs */
++			return G_SOURCE_CONTINUE;
++		}
++	}
++	if (++stuck < 4)		/* 4 x 500 ms */
++		return G_SOURCE_CONTINUE;
++	stuck = 0;
++	g_warning("releasing stuck mouse capture");
++	ReleaseCapture();
++	gdk_seat_ungrab(gdk_display_get_default_seat(gdk_display_get_default()));
++	return G_SOURCE_CONTINUE;
++}
++
++void gtkut_w32_modal_hook_init(void)
++{
++	if (gtkut_w32_modal_hook == NULL) {
++		gtkut_w32_modal_hook = SetWindowsHookExW(WH_CALLWNDPROC,
++				gtkut_w32_modal_hook_proc, NULL, GetCurrentThreadId());
++		g_timeout_add(500, gtkut_w32_capture_watchdog, NULL);
++	}
++}
++
++gboolean gtkut_w32_in_modal_loop(void)
++{
++	/* safety net: never report "modal" while no mouse button is down
++	 * and no menu is open for long; a lost EXIT message must not block
++	 * mail processing forever */
++	if (gtkut_w32_modal_depth > 0 &&
++	    !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
++	    !(GetAsyncKeyState(VK_RBUTTON) & 0x8000)) {
++		GUITHREADINFO gti;
++		memset(&gti, 0, sizeof(gti));
++		gti.cbSize = sizeof(gti);
++		if (GetGUIThreadInfo(GetCurrentThreadId(), &gti) &&
++		    !(gti.flags & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE)))
++			gtkut_w32_modal_depth = 0;
++	}
++	return gtkut_w32_modal_depth > 0;
++}
++#endif
+diff -ruN -x '*.orig' -x '*.rej' a/src/gtk/gtkutils.h b/src/gtk/gtkutils.h
+--- a/src/gtk/gtkutils.h	2026-11-28 19:08:48.000000000 +0100
++++ b/src/gtk/gtkutils.h	2026-12-07 23:24:45.438196100 +0100
+@@ -33,11 +33,27 @@
+ 
+ #include "gtkcmctree.h"
+ 
++#ifdef G_OS_WIN32
++/* TRUE while Windows runs a modal loop for one of our windows (moving or
++ * resizing a window, a native menu).  Pumping GTK events then can swallow
++ * the mouse-button-up of that loop: the pointer stays captured and nothing
++ * can be clicked until Alt-Tab. */
++gboolean gtkut_w32_in_modal_loop(void);
++void gtkut_w32_modal_hook_init(void);
++#define GTK_EVENTS_FLUSH() \
++{ \
++	if (!gtkut_w32_in_modal_loop()) \
++		while (gtk_events_pending()) \
++			gtk_main_iteration(); \
++}
++#else
++#define gtkut_w32_in_modal_loop() FALSE
+ #define GTK_EVENTS_FLUSH() \
+ { \
+ 	while (gtk_events_pending()) \
+ 		gtk_main_iteration(); \
+ }
++#endif
+ 
+ #define GTK_WIDGET_PTR(wid)	(*(GtkWidget **)wid)
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/src/headerview.c b/src/headerview.c
+--- a/src/headerview.c	2026-02-16 11:00:21.000000000 +0100
++++ b/src/headerview.c	2026-12-08 17:04:11.474502600 +0100
+@@ -41,6 +41,10 @@
+ #include "addrindex.h"
+ #include "hooks.h"
+ #include "avatars.h"
++#include "procheader.h"
++#include "procmsg.h"
++#include "file-utils.h"
++#include "utils.h"
+ 
+ static gint headerview_show_avatar	(HeaderView	*headerview,
+ 					 MsgInfo	*msginfo);
+@@ -49,6 +53,158 @@
+ static void headerview_save_contact_pic	(HeaderView	*headerview,
+ 					 MsgInfo	*msginfo);
+ 
++/* --- selecting / copying header fields --- */
++
++static GtkWidget **headerview_body_labels(HeaderView *headerview, GtkWidget **l)
++{
++	l[0] = headerview->from_body_label;
++	l[1] = headerview->to_body_label;
++	l[2] = headerview->ng_body_label;
++	l[3] = headerview->subject_body_label;
++	l[4] = headerview->date_body_label;
++	l[5] = headerview->tags_body_label;
++	l[6] = headerview->deliv_body_label;
++	l[7] = NULL;
++	return l;
++}
++
++void headerview_unselect(HeaderView *headerview)
++{
++	GtkWidget *l[8];
++	gint i, s, e;
++
++	if (headerview == NULL)
++		return;
++	headerview_body_labels(headerview, l);
++	for (i = 0; l[i] != NULL; i++)
++		if (gtk_label_get_selection_bounds(GTK_LABEL(l[i]), &s, &e))
++			gtk_label_select_region(GTK_LABEL(l[i]), 0, 0);
++}
++
++gboolean headerview_copy_selection(HeaderView *headerview)
++{
++	GtkWidget *l[8];
++	gint i, s, e;
++
++	if (headerview == NULL)
++		return FALSE;
++	headerview_body_labels(headerview, l);
++	for (i = 0; l[i] != NULL; i++) {
++		const gchar *text = gtk_label_get_text(GTK_LABEL(l[i]));
++
++		if (gtk_widget_get_visible(l[i]) && text && *text &&
++		    gtk_label_get_selection_bounds(GTK_LABEL(l[i]), &s, &e) &&
++		    s != e) {
++			const gchar *ps = g_utf8_offset_to_pointer(text, MIN(s, e));
++			const gchar *pe = g_utf8_offset_to_pointer(text, MAX(s, e));
++
++			gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
++					       ps, pe - ps);
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/* double-click: the whole field (GTK would select one word, and stops at
++ * '@' and '.' in addresses), copied right away */
++static gboolean headerview_select_field_idle(gpointer data)
++{
++	GtkWidget *label = GTK_WIDGET(data);
++	const gchar *text = gtk_label_get_text(GTK_LABEL(label));
++
++	if (text && *text) {
++		gtk_label_select_region(GTK_LABEL(label), 0, -1);
++		gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
++				       text, -1);
++	}
++	g_object_unref(label);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean headerview_label_pressed(GtkWidget *widget, GdkEventButton *event,
++					 gpointer data)
++{
++	HeaderView *headerview = (HeaderView *)data;
++	GtkWidget *l[8];
++	gint i;
++
++	if (event->button != 1)
++		return FALSE;
++	/* only one field selected at a time */
++	headerview_body_labels(headerview, l);
++	for (i = 0; l[i] != NULL; i++)
++		if (l[i] != widget)
++			gtk_label_select_region(GTK_LABEL(l[i]), 0, 0);
++	if (event->type == GDK_2BUTTON_PRESS)
++		/* after GTK's own word selection */
++		g_idle_add(headerview_select_field_idle, g_object_ref(widget));
++	return FALSE;
++}
++
++static void headerview_connect_dblclick(HeaderView *headerview)
++{
++	GtkWidget *l[8];
++	gint i;
++
++	headerview_body_labels(headerview, l);
++	for (i = 0; l[i] != NULL; i++)
++		g_signal_connect(l[i], "button-press-event",
++				 G_CALLBACK(headerview_label_pressed), headerview);
++}
++
++/* the address the receiving server delivered the mail to; the To: header
++ * is free text from the sender (Bcc spam: "To: Recipients <x@y>") */
++static gchar *headerview_get_delivered_to(MsgInfo *msginfo)
++{
++	HeaderEntry hentry[] = {{"Envelope-To:",   NULL, FALSE},
++				{"Delivered-To:",  NULL, FALSE},
++				{"X-Original-To:", NULL, FALSE},
++				{"X-Envelope-To:", NULL, FALSE},
++				{NULL,             NULL, FALSE}};
++	gchar *found[4] = {NULL, NULL, NULL, NULL};
++	gchar *buf = NULL, *file, *ret = NULL;
++	FILE *fp;
++	gint hnum, i;
++
++	if (msginfo == NULL)
++		return NULL;
++	file = procmsg_get_message_file_path(msginfo);
++	/* only local / cached files, never trigger a download */
++	if (file == NULL || !is_file_exist(file)) {
++		g_free(file);
++		return NULL;
++	}
++	fp = claws_fopen(file, "rb");
++	g_free(file);
++	if (fp == NULL)
++		return NULL;
++	/* the first (topmost) one of each kind is the final delivery */
++	while ((hnum = procheader_get_one_field(&buf, fp, hentry)) != -1) {
++		if (hnum >= 0 && hnum < 4 && found[hnum] == NULL) {
++			gchar *v = g_strdup(buf + strlen(hentry[hnum].name));
++
++			g_strstrip(v);
++			if (*v)
++				found[hnum] = v;
++			else
++				g_free(v);
++		}
++		g_free(buf);
++		buf = NULL;
++	}
++	claws_fclose(fp);
++	for (i = 0; i < 4; i++) {
++		if (ret == NULL && found[i] != NULL)
++			ret = found[i];
++		else
++			g_free(found[i]);
++	}
++	if (ret && strchr(ret, '<') && !strchr(ret, ','))
++		extract_address(ret);
++	return ret;
++}
++
+ HeaderView *headerview_create(void)
+ {
+ 	HeaderView *headerview;
+@@ -67,6 +223,10 @@
+ 	GtkWidget *subject_body_label;
+ 	GtkWidget *tags_header_label;
+ 	GtkWidget *tags_body_label;
++	GtkWidget *date_header_label;
++	GtkWidget *date_body_label;
++	GtkWidget *deliv_header_label;
++	GtkWidget *deliv_body_label;
+ 
+ 	debug_print("Creating header view...\n");
+ 	headerview = g_new0(HeaderView, 1);
+@@ -95,6 +255,18 @@
+ 	subject_body_label   = gtk_label_new("");
+ 	tags_header_label = gtk_label_new(_("Tags:"));
+ 	tags_body_label   = gtk_label_new("");
++	date_header_label = gtk_label_new(prefs_common_translated_header_name("Date:"));
++	date_body_label   = gtk_label_new("");
++	gtk_label_set_selectable(GTK_LABEL(date_body_label), TRUE);
++	gtk_widget_set_can_focus(date_body_label, FALSE);
++	deliv_header_label = gtk_label_new(_("Delivered to:"));
++	deliv_body_label   = gtk_label_new("");
++	gtk_label_set_selectable(GTK_LABEL(deliv_body_label), TRUE);
++	gtk_widget_set_can_focus(deliv_body_label, FALSE);
++	gtk_widget_set_tooltip_text(deliv_header_label,
++		_("The address the mail was actually delivered to (Envelope-To / "
++		  "Delivered-To), set by the receiving server. The To: line is "
++		  "written by the sender and can be anything."));
+ 
+ 	gtk_label_set_selectable(GTK_LABEL(from_body_label), TRUE);
+ 	gtk_label_set_selectable(GTK_LABEL(to_body_label), TRUE);
+@@ -112,10 +284,14 @@
+ 	gtk_box_pack_start(GTK_BOX(hbox1), from_body_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox1), to_header_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox1), to_body_label, TRUE, TRUE, 0);
++	gtk_box_pack_start(GTK_BOX(hbox1), deliv_header_label, FALSE, FALSE, 0);
++	gtk_box_pack_start(GTK_BOX(hbox1), deliv_body_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox1), ng_header_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox1), ng_body_label, TRUE, TRUE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox2), subject_header_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox2), subject_body_label, TRUE, TRUE, 0);
++	gtk_box_pack_start(GTK_BOX(hbox2), date_header_label, FALSE, FALSE, 0);
++	gtk_box_pack_start(GTK_BOX(hbox2), date_body_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox3), tags_header_label, FALSE, FALSE, 0);
+ 	gtk_box_pack_start(GTK_BOX(hbox3), tags_body_label, TRUE, TRUE, 0);
+ 
+@@ -139,6 +315,12 @@
+ 	headerview->subject_body_label   = subject_body_label;
+ 	headerview->tags_header_label = tags_header_label;
+ 	headerview->tags_body_label   = tags_body_label;
++	headerview->date_header_label = date_header_label;
++	headerview->date_body_label   = date_body_label;
++	headerview->deliv_header_label = deliv_header_label;
++	headerview->deliv_body_label   = deliv_body_label;
++
++	headerview_connect_dblclick(headerview);
+ 
+ 	gtk_widget_show_all(hbox);
+ 
+@@ -157,6 +339,8 @@
+ 		gtk_widget_override_font(headerview->ng_body_label, normalfont);
+ 		gtk_widget_override_font(headerview->subject_body_label, normalfont);
+ 		gtk_widget_override_font(headerview->tags_body_label, normalfont);
++		gtk_widget_override_font(headerview->date_body_label, normalfont);
++		gtk_widget_override_font(headerview->deliv_body_label, normalfont);
+ 		pango_font_description_free(normalfont);
+ 	}
+ 
+@@ -172,6 +356,8 @@
+ 		gtk_widget_override_font(headerview->ng_header_label, boldfont);
+ 		gtk_widget_override_font(headerview->subject_header_label, boldfont);
+ 		gtk_widget_override_font(headerview->tags_header_label, boldfont);
++		gtk_widget_override_font(headerview->date_header_label, boldfont);
++		gtk_widget_override_font(headerview->deliv_header_label, boldfont);
+ 		pango_font_description_free(boldfont);
+ 	}
+ }
+@@ -210,6 +396,24 @@
+ 			   msginfo->subject ? msginfo->subject :
+ 			   _("(No Subject)"));
+ 	gtk_label_set_ellipsize(GTK_LABEL(headerview->subject_body_label), TRUE);
++	/* same format as the date column of the message list */
++	if (msginfo->date_t > 0) {
++		gchar date[80];
++
++		procheader_date_get_localtime(date, sizeof(date), msginfo->date_t);
++		gtk_label_set_text(GTK_LABEL(headerview->date_body_label), date);
++	} else if (msginfo->date)
++		gtk_label_set_text(GTK_LABEL(headerview->date_body_label), msginfo->date);
++	{
++		gchar *deliv = headerview_get_delivered_to(msginfo);
++
++		if (deliv) {
++			gtk_label_set_text(GTK_LABEL(headerview->deliv_body_label), deliv);
++			gtk_widget_show(headerview->deliv_header_label);
++			gtk_widget_show(headerview->deliv_body_label);
++			g_free(deliv);
++		}
++	}
+ 	if (tags) {
+ 		gtk_label_set_text(GTK_LABEL(headerview->tags_body_label),
+ 				   tags);
+@@ -366,6 +570,10 @@
+ 	gtk_label_set_text(GTK_LABEL(headerview->ng_body_label), "");
+ 	gtk_label_set_text(GTK_LABEL(headerview->subject_body_label), "");
+ 	gtk_label_set_text(GTK_LABEL(headerview->tags_body_label), "");
++	gtk_label_set_text(GTK_LABEL(headerview->date_body_label), "");
++	gtk_label_set_text(GTK_LABEL(headerview->deliv_body_label), "");
++	gtk_widget_hide(headerview->deliv_header_label);
++	gtk_widget_hide(headerview->deliv_body_label);
+ 	gtk_widget_hide(headerview->to_header_label);
+ 	gtk_widget_hide(headerview->to_body_label);
+ 	gtk_widget_hide(headerview->ng_header_label);
+diff -ruN -x '*.orig' -x '*.rej' a/src/headerview.h b/src/headerview.h
+--- a/src/headerview.h	2022-05-06 12:11:04.000000000 +0200
++++ b/src/headerview.h	2026-12-08 17:03:15.388326200 +0100
+@@ -40,6 +40,10 @@
+ 	GtkWidget *subject_body_label;
+ 	GtkWidget *tags_header_label;
+ 	GtkWidget *tags_body_label;
++	GtkWidget *date_header_label;
++	GtkWidget *date_body_label;
++	GtkWidget *deliv_header_label;
++	GtkWidget *deliv_body_label;
+ 
+ 	GtkWidget *image;
+ };
+@@ -52,5 +56,8 @@
+ void headerview_set_visibility	(HeaderView	*headerview,
+ 				 gboolean	 visibility);
+ void headerview_destroy		(HeaderView	*headerview);
++/* copies a selection in one of the header fields to the clipboard */
++gboolean headerview_copy_selection	(HeaderView	*headerview);
++void headerview_unselect		(HeaderView	*headerview);
+ void headerview_set_font	(HeaderView 	*headerview);
+ #endif /* __HEADERVIEW_H__ */
+diff -ruN -x '*.orig' -x '*.rej' a/src/inc.c b/src/inc.c
+--- a/src/inc.c	2026-11-02 15:42:30.000000000 +0100
++++ b/src/inc.c	2026-12-08 09:20:53.599751600 +0100
+@@ -95,7 +95,11 @@
+ static IncSession *inc_session_new	(PrefsAccount		*account);
+ static void inc_session_destroy		(IncSession		*session);
+ static gint inc_start			(IncProgressDialog	*inc_dialog);
+-static IncState inc_pop3_session_do	(IncSession		*session);
++static IncState inc_pop3_session_start	(IncSession		*session);
++static IncState inc_pop3_session_result	(IncSession		*session);
++static void inc_start_async		(IncProgressDialog	*inc_dialog,
++					 void (*done_func)(gint, gpointer),
++					 gpointer		 done_data);
+ 
+ static void inc_progress_dialog_update	(IncProgressDialog	*inc_dialog,
+ 					 IncSession		*inc_session);
+@@ -125,7 +129,8 @@
+ 					 const gchar	*file);
+ 
+ static void inc_put_error		(IncState	 istate,
+-					 Pop3Session 	*session);
++					 Pop3Session	*session,
++					 IncProgressDialog *inc_dialog);
+ 
+ static void inc_showlog_cb		(GtkWidget	*widget,
+ 					 gpointer	 data);
+@@ -229,6 +234,12 @@
+ 
+ 	mainwin = mainwindow_get_mainwindow();
+ 
++	if (acc->receive_in_progress) {
++		/* being retrieved right now: that login serves POP before SMTP */
++		debug_print("INC: POP before SMTP: account %d busy, skipping\n",
++			    acc->account_id);
++		return;
++	}
+     	session = inc_session_new(acc);
+     	if (!session) return;
+ 	POP3_SESSION(session->session)->pop_before_smtp = TRUE;
+@@ -264,6 +275,11 @@
+ 		folderview_check_new(FOLDER(account->folder));
+ 		return 0;
+ 	case A_POP3:
++		if (account->receive_in_progress) {
++			debug_print("INC: account %d already being retrieved\n",
++				    account->account_id);
++			return 0;
++		}
+ 		session = inc_session_new(account);
+ 		if (!session) return 0;
+ 		
+@@ -316,6 +332,25 @@
+ 	return new_msgs;
+ }
+ 
++typedef struct _IncListDone {
++	MainWindow *mainwin;
++	gint new_msgs;		/* from IMAP/NNTP/local accounts */
++	gboolean autocheck;
++	gboolean notify;
++} IncListDone;
++
++static void inc_account_list_done(gint new_msgs, gpointer data)
++{
++	IncListDone *done = (IncListDone *)data;
++
++	new_msgs += done->new_msgs;
++	inc_update_stats(new_msgs);
++	inc_finished(done->mainwin, new_msgs > 0, done->autocheck);
++	main_window_unlock(done->mainwin);
++	inc_notify_cmd(new_msgs, done->notify);
++	g_free(done);
++}
++
+ void inc_account_list_mail(MainWindow *mainwin, GList *account_list, gboolean autocheck,
+ 			  gboolean notify)
+ {
+@@ -399,14 +434,25 @@
+ 
+ 
+ 	if (queue_list) {
++		IncListDone *done = g_new0(IncListDone, 1);
++
++		done->mainwin = mainwin;
++		done->new_msgs = new_msgs;
++		done->autocheck = autocheck;
++		done->notify = notify;
++
+ 		inc_dialog = inc_progress_dialog_create(autocheck);
+ 		inc_dialog->queue_list = queue_list;
+ 		inc_dialog->mainwin = mainwin;
++		inc_dialog->autocheck = autocheck;
+ 		inc_progress_dialog_set_list(inc_dialog);
+ 
+ 		toolbar_main_set_sensitive(mainwin);
+ 		main_window_set_menu_sensitive(mainwin);
+-		new_msgs += inc_start(inc_dialog);
++
++		/* returns at once; the main window stays usable */
++		inc_start_async(inc_dialog, inc_account_list_done, done);
++		return;
+ 	}
+ 
+ 	inc_update_stats(new_msgs);
+@@ -530,6 +576,7 @@
+ 		Pop3Session *pop3_session = POP3_SESSION(session->session);
+ 
+ 		session->data = inc_dialog;
++		session->row = inc_dialog->total_sessions++;
+ 
+ 		progress_dialog_list_set(inc_dialog->dialog,
+ 					 -1, NULL,
+@@ -577,6 +624,7 @@
+ 
+ 	session->session = pop3_session_new(account);
+ 	session->session->data = session;
++	session->host = g_ascii_strdown(account->recv_server, -1);
+ 	POP3_SESSION(session->session)->drop_message = inc_drop_message;
+ 	session_set_recv_message_notify(session->session,
+ 					inc_recv_message, session);
+@@ -594,6 +642,7 @@
+ 	cm_return_if_fail(session != NULL);
+ 
+ 	session_destroy(session->session);
++	g_free(session->host);
+ 	g_free(session);
+ }
+ 
+@@ -609,25 +658,574 @@
+ #endif
+ }
+ 
+-static gint inc_start(IncProgressDialog *inc_dialog)
++/* ------------------------------------------------------------------
++ * Parallel retrieval
++ *
++ * POP3 sessions are event driven (GLib main loop), so several of them can
++ * run at the same time without extra threads.  A small scheduler starts up
++ * to inc_max_parallel sessions (at most inc_max_per_host against the same
++ * server, so providers like GMX don't throttle us) and polls them every
++ * 100 ms; finished sessions are filtered and stored one at a time in the
++ * main thread, exactly as before.
++ *
++ * Servers that fail inc_host_fail_threshold times in a row (connect error,
++ * timeout, ...) are skipped by automatic checks for inc_host_backoff_mins.
++ * ------------------------------------------------------------------ */
++
++#define INC_SCHED_INTERVAL	100
++
++/* Completion (filtering, moving messages) may run nested main loops;
++ * one completion at a time across all receive dialogs. */
++static gboolean inc_sched_busy = FALSE;
++
++typedef struct _IncHostState {
++	gint fails;
++	time_t paused_until;
++} IncHostState;
++
++static GHashTable *inc_host_states = NULL;
++
++static IncHostState *inc_host_state_get(const gchar *host)
+ {
+-	IncSession *session;
+-	GList *qlist;
+-	Pop3Session *pop3_session;
++	IncHostState *st;
++
++	if (!inc_host_states)
++		inc_host_states = g_hash_table_new_full(g_str_hash, g_str_equal,
++							g_free, g_free);
++	st = g_hash_table_lookup(inc_host_states, host);
++	if (!st) {
++		st = g_new0(IncHostState, 1);
++		g_hash_table_insert(inc_host_states, g_strdup(host), st);
++	}
++	return st;
++}
++
++static gboolean inc_host_paused(const gchar *host, time_t *until)
++{
++	IncHostState *st;
++
++	if (!host || !inc_host_states)
++		return FALSE;
++	st = g_hash_table_lookup(inc_host_states, host);
++	if (!st || st->paused_until <= time(NULL))
++		return FALSE;
++	if (until)
++		*until = st->paused_until;
++	return TRUE;
++}
++
++static void inc_host_record_result(const gchar *host, IncState state)
++{
++	IncHostState *st;
++
++	if (!host)
++		return;
++	st = inc_host_state_get(host);
++
++	switch (state) {
++	case INC_CONNECT_ERROR:
++	case INC_TIMEOUT:
++	case INC_SOCKET_ERROR:
++	case INC_EOF:
++		st->fails++;
++		if (prefs_common.inc_host_fail_threshold > 0 &&
++		    prefs_common.inc_host_backoff_mins > 0 &&
++		    st->fails >= prefs_common.inc_host_fail_threshold &&
++		    st->paused_until <= time(NULL)) {
++			st->paused_until = time(NULL) +
++				(time_t)prefs_common.inc_host_backoff_mins * 60;
++			log_warning(LOG_PROTOCOL,
++				_("POP3 server %s failed %d times in a row; "
++				  "automatic checks will skip it for %d minutes\n"),
++				host, st->fails, prefs_common.inc_host_backoff_mins);
++		}
++		break;
++	case INC_CANCEL:
++		break;
++	default:
++		/* server answered: reset */
++		st->fails = 0;
++		st->paused_until = 0;
++		break;
++	}
++}
++
++static gint inc_count_host(GList *list, const gchar *host)
++{
++	gint n = 0;
++
++	for (; list != NULL; list = list->next) {
++		IncSession *s = list->data;
++		if (s->host && host && !strcmp(s->host, host))
++			n++;
++	}
++	return n;
++}
++
++#define SET_PIXMAP_AND_TEXT(row, pix, str)				   \
++{									   \
++	progress_dialog_list_set(inc_dialog->dialog,			   \
++				 row,					   \
++				 pix,					   \
++				 NULL,					   \
++				 str);					   \
++}
++
++static void inc_sched_update_label(IncProgressDialog *inc_dialog)
++{
++	gint active = g_list_length(inc_dialog->active_list);
++	gint waiting = g_list_length(inc_dialog->queue_list);
++	gchar *buf;
++
++	if (inc_dialog->total_sessions > 0)
++		progress_dialog_set_fraction(inc_dialog->dialog,
++			(gfloat)inc_dialog->finished_sessions /
++			(gfloat)inc_dialog->total_sessions);
++
++	if (active <= 1)
++		return;	/* single session: its own detailed label is shown */
++
++	buf = g_strdup_printf(_("Retrieving from %d accounts in parallel "
++				"(%d waiting, %d of %d done)"),
++			      active, waiting, inc_dialog->finished_sessions,
++			      inc_dialog->total_sessions);
++	progress_dialog_set_label(inc_dialog->dialog, buf);
++	g_free(buf);
++}
++
++/* Drops sessions that were not started yet (after cancel / fatal error) */
++static void inc_drop_pending(IncProgressDialog *inc_dialog)
++{
++	while (inc_dialog->queue_list != NULL) {
++		IncSession *session = inc_dialog->queue_list->data;
++
++		SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
++		inc_dialog->queue_list =
++			g_list_remove(inc_dialog->queue_list, session);
++		inc_session_destroy(session);
++		inc_dialog->finished_sessions++;
++	}
++}
++
++/* Post-processing of one finished session (was the loop body of inc_start) */
++static void inc_session_complete(IncProgressDialog *inc_dialog,
++				 IncSession *session)
++{
++	Pop3Session *pop3_session = POP3_SESSION(session->session);
+ 	IncState inc_state;
+-	gint new_msgs = 0;
+ 	gchar *msg;
+-	gchar *fin_msg;
+ 	FolderItem *processing, *inbox;
+ 	GSList *msglist, *msglist_element;
+-	gboolean cancelled = FALSE;
++	GSList *filtered, *unfiltered;
++
++	inc_dialog->active_list = g_list_remove(inc_dialog->active_list, session);
++
++	if (session->start_failed)
++		inc_state = session->inc_state;
++	else
++		inc_state = inc_pop3_session_result(session);
++
++	inc_host_record_result(session->host, inc_state);
++
++	switch (inc_state) {
++	case INC_SUCCESS:
++		if (pop3_session->cur_total_num > 0)
++			msg = g_strdup_printf(
++				ngettext("Done (%d message (%s) received)",
++					 "Done (%d messages (%s) received)",
++				 pop3_session->cur_total_num),
++				 pop3_session->cur_total_num,
++				 to_human_readable((goffset)pop3_session->cur_total_recv_bytes));
++		else
++			msg = g_strdup_printf(_("Done (no new messages)"));
++		SET_PIXMAP_AND_TEXT(session->row, okpix, msg);
++		g_free(msg);
++		break;
++	case INC_CONNECT_ERROR:
++		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Connection failed"));
++		break;
++	case INC_AUTH_FAILED:
++		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Auth failed"));
++		if (pop3_session->ac_prefs->session_passwd) {
++			g_free(pop3_session->ac_prefs->session_passwd);
++			pop3_session->ac_prefs->session_passwd = NULL;
++		}
++		break;
++	case INC_LOCKED:
++		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Locked"));
++		break;
++	case INC_ERROR:
++	case INC_NO_SPACE:
++	case INC_IO_ERROR:
++	case INC_SOCKET_ERROR:
++	case INC_EOF:
++		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Error"));
++		break;
++	case INC_TIMEOUT:
++		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Timeout"));
++		break;
++	case INC_CANCEL:
++		SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
++		break;
++	default:
++		break;
++	}
++
++	if (pop3_session->error_val == PS_AUTHFAIL) {
++		if(prefs_common.show_recv_err_dialog) {
++			if((prefs_common.recv_dialog_mode == RECV_DIALOG_ALWAYS) ||
++			    ((prefs_common.recv_dialog_mode == RECV_DIALOG_MANUAL) && focus_window))
++				manage_window_focus_in(inc_dialog->dialog->window, NULL, NULL);
++		}
++	}
++
++	/* CLAWS: perform filtering actions on dropped message */
++	/* CLAWS: get default inbox (perhaps per account) */
++	if (pop3_session->ac_prefs->inbox) {
++		/* CLAWS: get destination folder / mailbox */
++		inbox = folder_find_item_from_identifier(pop3_session->ac_prefs->inbox);
++		if (!inbox)
++			inbox = folder_get_default_inbox();
++	} else
++		inbox = folder_get_default_inbox();
++
++	/* get list of messages in processing (one folder per account) */
++	processing = folder_get_default_processing(pop3_session->ac_prefs->account_id);
++	folder_item_scan(processing);
++	msglist = folder_item_get_msg_list(processing);
++
++	/* process messages */
++	folder_item_update_freeze();
++
++	procmsg_msglist_filter(msglist, pop3_session->ac_prefs,
++			&filtered, &unfiltered,
++			pop3_session->ac_prefs->filter_on_recv);
++
++	filtering_move_and_copy_msgs(msglist);
++	if (unfiltered != NULL)
++		folder_item_move_msgs(inbox, unfiltered);
++
++	for(msglist_element = msglist; msglist_element != NULL;
++	    msglist_element = msglist_element->next) {
++		procmsg_msginfo_free((MsgInfo**)&(msglist_element->data));
++	}
++	folder_item_update_thaw();
++
++	g_slist_free(msglist);
++	g_slist_free(filtered);
++	g_slist_free(unfiltered);
++
++	inc_dialog->new_msgs += pop3_session->cur_total_num;
++
++	pop3_write_uidl_list(pop3_session);
++
++	if (inc_state != INC_SUCCESS && inc_state != INC_CANCEL) {
++		inc_put_error(inc_state, pop3_session, inc_dialog);
++		if (inc_state == INC_NO_SPACE ||
++		    inc_state == INC_IO_ERROR) {
++			GList *cur;
++
++			inc_dialog->stop_all = TRUE;
++			for (cur = inc_dialog->active_list; cur != NULL; cur = cur->next)
++				((IncSession *)cur->data)->inc_state = INC_CANCEL;
++		}
++	}
++	folder_item_free_cache(processing, TRUE);
++
++	inc_session_destroy(session);
++	inc_dialog->finished_sessions++;
++}
++
++/* Starts as many waiting sessions as the limits allow */
++static void inc_sched_fill(IncProgressDialog *inc_dialog)
++{
++	gint max_par = MAX(1, prefs_common.inc_max_parallel);
++	gint max_host = prefs_common.inc_max_per_host > 0 ?
++			prefs_common.inc_max_per_host : max_par;
++	GList *cur = inc_dialog->queue_list;
++
++	while (cur != NULL && !inc_dialog->cancelled && !inc_dialog->stop_all &&
++	       (gint)g_list_length(inc_dialog->active_list) < max_par) {
++		IncSession *session = cur->data;
++		GList *next = cur->next;
++		time_t until;
++
++		if (inc_dialog->autocheck &&
++		    inc_host_paused(session->host, &until)) {
++			gchar *buf, *tstr;
++			GDateTime *dt = g_date_time_new_from_unix_local(until);
++
++			tstr = g_date_time_format(dt, "%H:%M");
++			g_date_time_unref(dt);
++			buf = g_strdup_printf(_("Skipped (server paused until %s)"), tstr);
++			SET_PIXMAP_AND_TEXT(session->row, errorpix, buf);
++			log_message(LOG_PROTOCOL, _("Account '%s': skipped, server %s paused until %s\n"),
++				    POP3_SESSION(session->session)->ac_prefs->account_name,
++				    session->host, tstr);
++			if (!inc_dialog->errors)
++				inc_dialog->errors = g_string_new(NULL);
++			g_string_append_printf(inc_dialog->errors, "%s: %s\n",
++				POP3_SESSION(session->session)->ac_prefs->account_name, buf);
++			g_free(buf);
++			g_free(tstr);
++			inc_dialog->queue_list =
++				g_list_delete_link(inc_dialog->queue_list, cur);
++			inc_session_destroy(session);
++			inc_dialog->finished_sessions++;
++			cur = next;
++			continue;
++		}
++
++		if (inc_count_host(inc_dialog->active_list, session->host) >= max_host) {
++			cur = next;
++			continue;
++		}
++
++		inc_dialog->queue_list = g_list_delete_link(inc_dialog->queue_list, cur);
++		inc_dialog->active_list = g_list_append(inc_dialog->active_list, session);
++
++		SET_PIXMAP_AND_TEXT(session->row, currentpix, _("Retrieving"));
++		progress_dialog_scroll_to_row(inc_dialog->dialog, session->row);
++
++		if (inc_pop3_session_start(session) != INC_SUCCESS)
++			session->start_failed = TRUE;
++
++		/* a dialog shown while starting may have cancelled us */
++		if (inc_dialog->cancelled)
++			break;
++		cur = next;
++	}
++}
++
++/* One non-modal window listing the problems of the last run.  It is
++ * replaced by the next run and closed automatically by an error-free one,
++ * so windows never pile up and nothing waits for a click. */
++static GtkWidget *inc_error_window = NULL;
++static gchar *inc_last_errors = NULL;
++static gchar *inc_last_errors_time = NULL;
++static gboolean inc_error_window_replacing = FALSE;
++
++static void inc_error_window_destroyed(GtkWidget *widget, gpointer data)
++{
++	IncErrorsHookData hd;
++
++	inc_error_window = NULL;
++	if (inc_error_window_replacing || !inc_last_errors)
++		return;
++	/* closed by the user: problems seen, stop the alarm */
++	hd.had_errors = TRUE;
++	hd.text = inc_last_errors;
++	hd.acknowledged = TRUE;
++	hooks_invoke(INC_ERRORS_HOOKLIST, &hd);
++}
++
++gboolean inc_has_last_errors(void)
++{
++	return inc_last_errors != NULL && *inc_last_errors;
++}
++
++static void inc_error_window_open(gboolean focus);
++
++static void inc_error_window_response(GtkDialog *dialog, gint response,
++				      gpointer data)
++{
++	if (response == 1) {
++		MainWindow *mainwin = mainwindow_get_mainwindow();
++		if (mainwin && mainwin->logwin)
++			log_window_show(mainwin->logwin);
++	}
++	gtk_widget_destroy(GTK_WIDGET(dialog));
++}
++
++static void inc_error_window_close(void)
++{
++	if (inc_error_window) {
++		inc_error_window_replacing = TRUE;
++		gtk_widget_destroy(inc_error_window);
++		inc_error_window_replacing = FALSE;
++		inc_error_window = NULL;
++	}
++}
++
++static void inc_error_window_open(gboolean focus)
++{
++	inc_error_window_close();
++	if (!inc_has_last_errors())
++		return;
++
++	inc_error_window = gtk_message_dialog_new(NULL, 0,
++				GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
++				_("Problems while retrieving mail (%s)"),
++				inc_last_errors_time ? inc_last_errors_time : "");
++	gtk_message_dialog_format_secondary_text(
++		GTK_MESSAGE_DIALOG(inc_error_window), "%s", inc_last_errors);
++	gtk_dialog_add_buttons(GTK_DIALOG(inc_error_window),
++			       _("_View log"), 1, _("_Close"), GTK_RESPONSE_CLOSE,
++			       NULL);
++	gtk_window_set_title(GTK_WINDOW(inc_error_window), _("Claws Mail"));
++	gtk_window_set_modal(GTK_WINDOW(inc_error_window), FALSE);
++	g_signal_connect(inc_error_window, "response",
++			 G_CALLBACK(inc_error_window_response), NULL);
++	g_signal_connect(inc_error_window, "destroy",
++			 G_CALLBACK(inc_error_window_destroyed), NULL);
++	if (focus)
++		gtk_window_present(GTK_WINDOW(inc_error_window));
++	else
++		gtk_widget_show(inc_error_window);
++}
++
++void inc_show_last_errors(void)
++{
++	inc_error_window_open(TRUE);
++}
++
++/* remember the problems of the last full run; the window opens by itself
++ * only if enabled (never by default on Windows: the tray icon shows it) */
++static void inc_show_error_summary(GString *errors)
++{
++	GDateTime *dt;
++
++	g_free(inc_last_errors);
++	inc_last_errors = NULL;
++	g_free(inc_last_errors_time);
++	inc_last_errors_time = NULL;
++	if (errors != NULL && errors->len > 0) {
++		inc_last_errors = g_strdup(errors->str);
++		dt = g_date_time_new_now_local();
++		inc_last_errors_time = g_date_time_format(dt, "%H:%M");
++		g_date_time_unref(dt);
++	}
++
++	if (!inc_has_last_errors()) {
++		inc_error_window_close();
++		return;
++	}
++	if (inc_error_window)	/* already open: refresh content */
++		inc_error_window_open(FALSE);
++	else if (prefs_common.inc_error_popup)
++		inc_error_window_open(FALSE);
++}
++
++static void inc_sched_finish(IncProgressDialog *inc_dialog)
++{
++	void (*done_func)(gint, gpointer) = inc_dialog->done_func;
++	gpointer done_data = inc_dialog->done_data;
++	gint new_msgs = inc_dialog->new_msgs;
++	gchar *fin_msg;
++
++	if (new_msgs > 0)
++		fin_msg = g_strdup_printf(ngettext("Finished (%d new message)",
++					  	   "Finished (%d new messages)",
++					  	   new_msgs), new_msgs);
++	else
++		fin_msg = g_strdup_printf(_("Finished (no new messages)"));
++
++	progress_dialog_set_label(inc_dialog->dialog, fin_msg);
++	progress_dialog_set_fraction(inc_dialog->dialog, 1.0);
++
++	/* only full runs (several accounts) replace/close the summary; a
++	 * single-account check must not hide other servers' problems */
++	if (inc_dialog->total_sessions > 1 || inc_dialog->errors) {
++		IncErrorsHookData hd;
++
++		hd.had_errors = inc_dialog->errors != NULL &&
++				inc_dialog->errors->len > 0;
++		hd.text = hd.had_errors ? inc_dialog->errors->str : NULL;
++		hd.acknowledged = FALSE;
++
++		inc_show_error_summary(inc_dialog->errors);
++		/* e.g. the tray icon blinks and lists the problems */
++		hooks_invoke(INC_ERRORS_HOOKLIST, &hd);
++	}
++	if (inc_dialog->errors) {
++		g_string_free(inc_dialog->errors, TRUE);
++		inc_dialog->errors = NULL;
++	}
++
++	if (prefs_common.close_recv_dialog || !inc_dialog->show_dialog)
++		inc_progress_dialog_destroy(inc_dialog);
++	else {
++		gtk_window_set_title(GTK_WINDOW(inc_dialog->dialog->window),
++				     fin_msg);
++		gtk_button_set_label(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
++				     _("_Close"));
++		gtk_button_set_image(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
++			gtk_image_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON));
++	}
++
++	g_free(fin_msg);
+ 
++	if (done_func)
++		done_func(new_msgs, done_data);
++}
++
++static gboolean inc_sched_tick(gpointer data)
++{
++	IncProgressDialog *inc_dialog = (IncProgressDialog *)data;
++	GList *copy, *cur;
++
++	if (inc_dialog->in_sched || inc_sched_busy)
++		return G_SOURCE_CONTINUE;
++	/* Windows is moving/resizing a window or showing a menu: filtering and
++	 * storing mail would pump events inside that modal loop (stuck mouse
++	 * capture); network transfers keep running, finish them afterwards */
++	if (gtkut_w32_in_modal_loop())
++		return G_SOURCE_CONTINUE;
++	inc_dialog->in_sched = TRUE;
++	inc_sched_busy = TRUE;
++
++	copy = g_list_copy(inc_dialog->active_list);
++	for (cur = copy; cur != NULL; cur = cur->next) {
++		IncSession *session = cur->data;
++
++		if (!g_list_find(inc_dialog->active_list, session))
++			continue;
++		if (session->session->sync_tls_busy)
++			continue;	/* STARTTLS handshake in progress: retry later */
++		if (session->start_failed ||
++		    session->inc_state == INC_CANCEL ||
++		    !session_is_running(session->session))
++			inc_session_complete(inc_dialog, session);
++	}
++	g_list_free(copy);
++
++	if (inc_dialog->cancelled || inc_dialog->stop_all)
++		inc_drop_pending(inc_dialog);
++	else
++		inc_sched_fill(inc_dialog);
++
++	inc_sched_update_label(inc_dialog);
++	inc_dialog->in_sched = FALSE;
++	inc_sched_busy = FALSE;
++
++	if (inc_dialog->queue_list == NULL && inc_dialog->active_list == NULL) {
++		inc_dialog->sched_tag = 0;
++		inc_sched_finish(inc_dialog);
++		return G_SOURCE_REMOVE;
++	}
++	return G_SOURCE_CONTINUE;
++}
++
++/* Starts retrieval for all sessions in inc_dialog->queue_list and returns
++ * immediately; done_func(new_msgs, done_data) is called when all are done. */
++static void inc_start_async(IncProgressDialog *inc_dialog,
++			    void (*done_func)(gint, gpointer),
++			    gpointer done_data)
++{
++	IncSession *session;
++	GList *qlist;
++	Pop3Session *pop3_session;
++
++	inc_dialog->done_func = done_func;
++	inc_dialog->done_data = done_data;
++
++	/* ask for missing passwords up front (may show dialogs) */
+ 	qlist = inc_dialog->queue_list;
+-	while (qlist != NULL) {
++	while (qlist != NULL && !inc_dialog->cancelled) {
+ 		GList *next = qlist->next;
+ 
+ 		session = qlist->data;
+-		pop3_session = POP3_SESSION(session->session); 
++		pop3_session = POP3_SESSION(session->session);
+ 		pop3_session->user = g_strdup(pop3_session->ac_prefs->userid);
+ 
+ 		if (inc_dialog->show_dialog)
+@@ -635,7 +1233,7 @@
+ 				(inc_dialog->dialog->window,
+ 				 NULL, NULL);
+ #ifdef USE_OAUTH2
+-		if(pop3_session->ac_prefs->use_pop_auth && 
++		if(pop3_session->ac_prefs->use_pop_auth &&
+ 		   pop3_session->ac_prefs->pop_auth_type == POPAUTH_OAUTH2)
+ 		     oauth2_check_passwds (pop3_session->ac_prefs);
+ #endif
+@@ -646,7 +1244,17 @@
+ 					&(pop3_session->pass))) {
+ 			/* NOP */;
+ 		} else if ((pop3_session->pass = passwd_store_get_account(
+-						pop3_session->ac_prefs->account_id, PWS_ACCOUNT_RECV)) == NULL) {
++						pop3_session->ac_prefs->account_id, PWS_ACCOUNT_RECV)) == NULL &&
++			   inc_dialog->autocheck &&
++			   pop3_session->ac_prefs->session_passwd == NULL) {
++			/* background check: a modal password prompt would block
++			 * all other accounts; report it instead */
++			if (!inc_dialog->errors)
++				inc_dialog->errors = g_string_new(NULL);
++			g_string_append_printf(inc_dialog->errors, "%s: %s\n",
++				pop3_session->ac_prefs->account_name,
++				_("no saved password, use \"Get from all accounts\""));
++		} else if (pop3_session->pass == NULL) {
+ 			gchar *pass;
+ 
+ 			pass = input_dialog_query_password_keep
+@@ -667,189 +1275,65 @@
+ 		qlist = next;
+ 	}
+ 
+-#define SET_PIXMAP_AND_TEXT(pix, str)					   \
+-{									   \
+-	progress_dialog_list_set(inc_dialog->dialog,			   \
+-				 inc_dialog->cur_row,			   \
+-				 pix,					   \
+-				 NULL,					   \
+-				 str);					   \
+-}
+-
+-	for (; inc_dialog->queue_list != NULL && !cancelled; inc_dialog->cur_row++) {
+-		session = inc_dialog->queue_list->data;
+-		pop3_session = POP3_SESSION(session->session);
+-		GSList *filtered, *unfiltered;
++	/* drop accounts whose password prompt was cancelled */
++	qlist = inc_dialog->queue_list;
++	while (qlist != NULL) {
++		GList *next = qlist->next;
+ 
+-		if (pop3_session->pass == NULL) {
+-			SET_PIXMAP_AND_TEXT(okpix, _("Cancelled"));
++		session = qlist->data;
++		if (POP3_SESSION(session->session)->pass == NULL) {
++			SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
+ 			inc_dialog->queue_list =
+-				g_list_remove(inc_dialog->queue_list, session);
++				g_list_delete_link(inc_dialog->queue_list, qlist);
+ 			inc_session_destroy(session);
+-			continue;
+-		}
+-
+-		inc_progress_dialog_clear(inc_dialog);
+-		progress_dialog_scroll_to_row(inc_dialog->dialog,
+-					      inc_dialog->cur_row);
+-
+-		SET_PIXMAP_AND_TEXT(currentpix, _("Retrieving"));
+-
+-		/* begin POP3 session */
+-		inc_state = inc_pop3_session_do(session);
+-
+-		switch (inc_state) {
+-		case INC_SUCCESS:
+-			if (pop3_session->cur_total_num > 0)
+-				msg = g_strdup_printf(
+-					ngettext("Done (%d message (%s) received)",
+-						 "Done (%d messages (%s) received)",
+-					 pop3_session->cur_total_num),
+-					 pop3_session->cur_total_num,
+-					 to_human_readable((goffset)pop3_session->cur_total_recv_bytes));
+-			else
+-				msg = g_strdup_printf(_("Done (no new messages)"));
+-			SET_PIXMAP_AND_TEXT(okpix, msg);
+-			g_free(msg);
+-			break;
+-		case INC_CONNECT_ERROR:
+-			SET_PIXMAP_AND_TEXT(errorpix, _("Connection failed"));
+-			break;
+-		case INC_AUTH_FAILED:
+-			SET_PIXMAP_AND_TEXT(errorpix, _("Auth failed"));
+-			if (pop3_session->ac_prefs->session_passwd) {
+-				g_free(pop3_session->ac_prefs->session_passwd);
+-				pop3_session->ac_prefs->session_passwd = NULL;
+-			}
+-			break;
+-		case INC_LOCKED:
+-			SET_PIXMAP_AND_TEXT(errorpix, _("Locked"));
+-			break;
+-		case INC_ERROR:
+-		case INC_NO_SPACE:
+-		case INC_IO_ERROR:
+-		case INC_SOCKET_ERROR:
+-		case INC_EOF:
+-			SET_PIXMAP_AND_TEXT(errorpix, _("Error"));
+-			break;
+-		case INC_TIMEOUT:
+-			SET_PIXMAP_AND_TEXT(errorpix, _("Timeout"));
+-			break;
+-		case INC_CANCEL:
+-			SET_PIXMAP_AND_TEXT(okpix, _("Cancelled"));
+-			if (!inc_dialog->show_dialog)
+-				cancelled = TRUE;
+-			break;
+-		default:
+-			break;
+-		}
+-		
+-		if (pop3_session->error_val == PS_AUTHFAIL) {
+-			if(prefs_common.show_recv_err_dialog) {
+-				if((prefs_common.recv_dialog_mode == RECV_DIALOG_ALWAYS) ||
+-				    ((prefs_common.recv_dialog_mode == RECV_DIALOG_MANUAL) && focus_window))
+-					manage_window_focus_in(inc_dialog->dialog->window, NULL, NULL);
+-			}
+-		}
+-
+-		/* CLAWS: perform filtering actions on dropped message */
+-		/* CLAWS: get default inbox (perhaps per account) */
+-		if (pop3_session->ac_prefs->inbox) {
+-			/* CLAWS: get destination folder / mailbox */
+-			inbox = folder_find_item_from_identifier(pop3_session->ac_prefs->inbox);
+-			if (!inbox)
+-				inbox = folder_get_default_inbox();
+-		} else
+-			inbox = folder_get_default_inbox();
+-
+-		/* get list of messages in processing */
+-		processing = folder_get_default_processing(pop3_session->ac_prefs->account_id);
+-		folder_item_scan(processing);
+-		msglist = folder_item_get_msg_list(processing);
+-
+-		/* process messages */
+-		folder_item_update_freeze();
+-		
+-		procmsg_msglist_filter(msglist, pop3_session->ac_prefs, 
+-				&filtered, &unfiltered, 
+-				pop3_session->ac_prefs->filter_on_recv);
+-
+-		filtering_move_and_copy_msgs(msglist);
+-		if (unfiltered != NULL)		
+-			folder_item_move_msgs(inbox, unfiltered);
+-
+-		for(msglist_element = msglist; msglist_element != NULL; 
+-		    msglist_element = msglist_element->next) {
+-			procmsg_msginfo_free((MsgInfo**)&(msglist_element->data));
++			inc_dialog->finished_sessions++;
+ 		}
+-		folder_item_update_thaw();
+-		
+-		g_slist_free(msglist);
+-		g_slist_free(filtered);
+-		g_slist_free(unfiltered);
+-
+-		statusbar_pop_all();
++		qlist = next;
++	}
+ 
+-		new_msgs += pop3_session->cur_total_num;
++	inc_progress_dialog_clear(inc_dialog);
+ 
+-		pop3_write_uidl_list(pop3_session);
++	if (!inc_sched_busy) {
++		inc_dialog->in_sched = TRUE;
++		inc_sched_busy = TRUE;
++		inc_sched_fill(inc_dialog);
++		inc_sched_update_label(inc_dialog);
++		inc_dialog->in_sched = FALSE;
++		inc_sched_busy = FALSE;
++	}	/* else: the first tick starts the sessions */
+ 
+-		if (inc_state != INC_SUCCESS && inc_state != INC_CANCEL) {
+-			if (inc_dialog->show_dialog)
+-				manage_window_focus_in
+-					(inc_dialog->dialog->window,
+-					 NULL, NULL);
+-			inc_put_error(inc_state, pop3_session);
+-			if (inc_dialog->show_dialog)
+-				manage_window_focus_out
+-					(inc_dialog->dialog->window,
+-					 NULL, NULL);
+-			if (inc_state == INC_NO_SPACE ||
+-			    inc_state == INC_IO_ERROR)
+-				break;
+-		}
+-		folder_item_free_cache(processing, TRUE);
+-
+-		inc_session_destroy(session);
+-		inc_dialog->queue_list =
+-			g_list_remove(inc_dialog->queue_list, session);
+-	}
++	inc_dialog->sched_tag = g_timeout_add(INC_SCHED_INTERVAL,
++					      inc_sched_tick, inc_dialog);
++}
+ 
+ #undef SET_PIXMAP_AND_TEXT
+ 
+-	if (new_msgs > 0)
+-		fin_msg = g_strdup_printf(ngettext("Finished (%d new message)",
+-					  	   "Finished (%d new messages)",
+-					  	   new_msgs), new_msgs);
+-	else
+-		fin_msg = g_strdup_printf(_("Finished (no new messages)"));
++typedef struct _IncSyncWait {
++	gboolean done;
++	gint new_msgs;
++} IncSyncWait;
+ 
+-	progress_dialog_set_label(inc_dialog->dialog, fin_msg);
++static void inc_sync_done(gint new_msgs, gpointer data)
++{
++	IncSyncWait *w = (IncSyncWait *)data;
+ 
+-	while (inc_dialog->queue_list != NULL) {
+-		session = inc_dialog->queue_list->data;
+-		inc_session_destroy(session);
+-		inc_dialog->queue_list =
+-			g_list_remove(inc_dialog->queue_list, session);
+-	}
++	w->new_msgs = new_msgs;
++	w->done = TRUE;
++}
+ 
+-	if (prefs_common.close_recv_dialog || !inc_dialog->show_dialog)
+-		inc_progress_dialog_destroy(inc_dialog);
+-	else {
+-		gtk_window_set_title(GTK_WINDOW(inc_dialog->dialog->window),
+-				     fin_msg);
+-		gtk_button_set_label(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
+-				     _("_Close"));
+-		gtk_button_set_image(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
+-			gtk_image_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON));
+-	}
++/* Synchronous wrapper (single account, POP before SMTP) */
++static gint inc_start(IncProgressDialog *inc_dialog)
++{
++	IncSyncWait w = { FALSE, 0 };
+ 
+-	g_free(fin_msg);
++	inc_start_async(inc_dialog, inc_sync_done, &w);
++	while (!w.done)
++		gtk_main_iteration();
+ 
+-	return new_msgs;
++	return w.new_msgs;
+ }
+ 
+-static IncState inc_pop3_session_do(IncSession *session)
++static IncState inc_pop3_session_start(IncSession *session)
+ {
+ 	Pop3Session *pop3_session = POP3_SESSION(session->session);
+ 	IncProgressDialog *inc_dialog = (IncProgressDialog *)session->data;
+@@ -889,8 +1373,10 @@
+ 			  "server? The communication would not be "
+ 			  "secure."),
+ 			NULL, _("_Cancel"), NULL, _("Con_tinue connecting"), NULL, NULL,
+-			ALERTFOCUS_FIRST, FALSE, NULL, ALERT_WARNING) != G_ALERTALTERNATE)
++			ALERTFOCUS_FIRST, FALSE, NULL, ALERT_WARNING) != G_ALERTALTERNATE) {
++			session->inc_state = INC_CANCEL;
+ 			return INC_CANCEL;
++		}
+ 	}
+ #endif
+ 
+@@ -940,9 +1426,13 @@
+ 		return INC_CONNECT_ERROR;
+ 	}
+ 
+-	while (session_is_running(SESSION(pop3_session)) &&
+-	       session->inc_state != INC_CANCEL)
+-		gtk_main_iteration();
++	return INC_SUCCESS;
++}
++
++/* Maps the final session state to an IncState and disconnects */
++static IncState inc_pop3_session_result(IncSession *session)
++{
++	Pop3Session *pop3_session = POP3_SESSION(session->session);
+ 
+ 	if (session->inc_state == INC_SUCCESS) {
+ 		switch (pop3_session->error_val) {
+@@ -1006,6 +1496,9 @@
+ 
+ 	session = POP3_SESSION(inc_session->session);
+ 
++	if (g_list_length(inc_dialog->active_list) > 1)
++		return;	/* summary label is maintained by the scheduler */
++
+ 	switch (session->state) {
+ 	case POP3_GREETING:
+ 		break;
+@@ -1057,6 +1550,22 @@
+ 
+ 	if (!pop3_session->new_msg_exist) return;
+ 
++	if (g_list_length(inc_dialog->active_list) > 1) {
++		/* several accounts in parallel: per-row status only */
++		if (pop3_session->cur_total_num > 0) {
++			g_snprintf(buf, sizeof(buf),
++				   ngettext("Retrieving (%d message (%s) received)",
++				   	    "Retrieving (%d messages (%s) received)",
++					    pop3_session->cur_total_num),
++				   pop3_session->cur_total_num,
++				   to_human_readable
++				   ((goffset)pop3_session->cur_total_recv_bytes));
++			progress_dialog_list_set_status(inc_dialog->dialog,
++							inc_session->row, buf);
++		}
++		return;
++	}
++
+ 	cur_total = inc_session->cur_total_bytes;
+ 	total = pop3_session->total_bytes;
+ 	if (pop3_session->state == POP3_RETR ||
+@@ -1084,7 +1593,7 @@
+ 			   to_human_readable
+ 			   ((goffset)pop3_session->cur_total_recv_bytes));
+ 		progress_dialog_list_set_status(inc_dialog->dialog,
+-						inc_dialog->cur_row,
++						inc_session->row,
+ 						buf);
+ 	}
+ }
+@@ -1221,7 +1730,8 @@
+ 	return 0;
+ }
+ 
+-static void inc_put_error(IncState istate, Pop3Session *session)
++static void inc_put_error(IncState istate, Pop3Session *session,
++			  IncProgressDialog *inc_dialog)
+ {
+ 	gchar *log_msg = NULL;
+ 	gchar *err_msg = NULL;
+@@ -1315,10 +1825,24 @@
+ 		else
+ 			log_warning(LOG_PROTOCOL, "%s\n", log_msg);
+ 	}
+-	if (!prefs_common.show_recv_err_dialog && fatal_error)
+-		mainwindow_show_error();
++	if (fatal_error || log_msg)
++		mainwindow_show_error();	/* red error indicator, never blocks */
+ 
+-	if (err_msg) {
++	if (inc_dialog != NULL) {
++		/* never open a modal panel while retrieving: it would stop
++		 * every other account until somebody clicks it */
++		const gchar *text = err_msg ? err_msg : log_msg;
++
++		if (text) {
++			gchar *line = g_strdup_printf("%s: %s",
++				session->ac_prefs->account_name, text);
++			if (!inc_dialog->errors)
++				inc_dialog->errors = g_string_new(NULL);
++			g_string_append_printf(inc_dialog->errors, "%s\n", line);
++			g_free(line);
++		}
++		g_free(err_msg);
++	} else if (err_msg) {
+ 		alertpanel_error_log("%s", err_msg);
+ 		g_free(err_msg);
+ 	}
+@@ -1326,18 +1850,23 @@
+ 
+ static void inc_cancel(IncProgressDialog *dialog)
+ {
+-	IncSession *session;
++	GList *cur;
+ 
+ 	cm_return_if_fail(dialog != NULL);
+ 
+-	if (dialog->queue_list == NULL) {
++	if (dialog->queue_list == NULL && dialog->active_list == NULL &&
++	    dialog->sched_tag == 0) {
+ 		inc_progress_dialog_destroy(dialog);
+ 		return;
+ 	}
+ 
+-	session = dialog->queue_list->data;
++	if (dialog->cancelled)
++		return;
++	dialog->cancelled = TRUE;
+ 
+-	session->inc_state = INC_CANCEL;
++	/* running sessions are stopped by the scheduler, waiting ones dropped */
++	for (cur = dialog->active_list; cur != NULL; cur = cur->next)
++		((IncSession *)cur->data)->inc_state = INC_CANCEL;
+ 
+ 	log_message(LOG_PROTOCOL, _("Incorporation cancelled\n"));
+ }
+@@ -1349,10 +1878,27 @@
+ 
+ void inc_cancel_all(void)
+ {
+-	GList *cur;
++	GList *cur, *next;
+ 
+-	for (cur = inc_dialog_list; cur != NULL; cur = cur->next)
++	/* inc_cancel() may destroy a finished dialog and unlink it */
++	for (cur = inc_dialog_list; cur != NULL; cur = next) {
++		next = cur->next;
+ 		inc_cancel((IncProgressDialog *)cur->data);
++	}
++}
++
++/* TRUE while any retrieval is still running (not just a finished dialog
++ * left open) */
++gboolean inc_is_running(void)
++{
++	GList *cur;
++
++	for (cur = inc_dialog_list; cur != NULL; cur = cur->next) {
++		IncProgressDialog *d = cur->data;
++		if (d->sched_tag != 0 || d->active_list != NULL || d->queue_list != NULL)
++			return TRUE;
++	}
++	return FALSE;
+ }
+ 
+ static void inc_showlog_cb(GtkWidget *widget, gpointer data)
+@@ -1372,7 +1918,8 @@
+ {
+ 	IncProgressDialog *dialog = (IncProgressDialog *)data;
+ 
+-	if (dialog->queue_list == NULL)
++	if (dialog->queue_list == NULL && dialog->active_list == NULL &&
++	    dialog->sched_tag == 0)
+ 		inc_progress_dialog_destroy(dialog);
+ 
+ 	return TRUE;
+@@ -1552,6 +2099,12 @@
+ 		return FALSE;
+ 	}
+ 
++	if (inc_is_running()) {
++		debug_print("global inc: previous check still running, skipping\n");
++		inc_autocheck_timer_set();
++		return FALSE;
++	}
++
+  	inc_all_account_mail(mainwin, TRUE, FALSE, prefs_common.newmail_notify_auto);
+ 	inc_autocheck_timer_set();
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/src/inc.h b/src/inc.h
+--- a/src/inc.h	2022-05-06 12:11:04.000000000 +0200
++++ b/src/inc.h	2026-12-08 09:20:53.597242000 +0100
+@@ -61,8 +61,22 @@
+ 	GDateTime *progress_tv;
+ 	GDateTime *folder_tv;
+ 
+-	GList *queue_list;	/* list of IncSession */
++	GList *queue_list;	/* list of IncSession waiting to be started */
+ 	gint cur_row;
++
++	/* parallel retrieval */
++	GList *active_list;	/* list of IncSession being retrieved */
++	guint sched_tag;	/* scheduler timer */
++	gboolean in_sched;	/* re-entrancy guard */
++	gboolean autocheck;	/* automatic check: honour server back-off */
++	gboolean cancelled;
++	gboolean stop_all;	/* fatal local error (disk full...) */
++	gint total_sessions;
++	gint finished_sessions;
++	gint new_msgs;
++	void (*done_func)	(gint new_msgs, gpointer data);
++	gpointer done_data;
++	GString *errors;	/* collected per run, shown non-modally */
+ };
+ 
+ struct _IncSession
+@@ -73,10 +87,29 @@
+ 	gint cur_total_bytes;
+ 
+ 	gpointer data;
++
++	gint row;		/* row in the progress dialog list */
++	gchar *host;		/* lower-cased server name, for limits */
++	gboolean start_failed;
+ };
+ 
+ #define TIMEOUT_ITV	200
+ 
++/* invoked after a multi-account retrieval; source is an
++ * IncErrorsHookData * */
++#define INC_ERRORS_HOOKLIST "inc_errors_hooklist"
++
++typedef struct _IncErrorsHookData {
++	gboolean had_errors;
++	const gchar *text;	/* one line per problem, or NULL */
++	gboolean acknowledged;	/* the user closed the problem window */
++} IncErrorsHookData;
++
++/* window with the problems of the last run (never shown by itself on
++ * Windows; opened from the tray menu) */
++void inc_show_last_errors(void);
++gboolean inc_has_last_errors(void);
++
+ void inc_mail			(MainWindow	*mainwin,
+ 				 gboolean	 notify);
+ gint inc_account_mail		(MainWindow	*mainwin,
+@@ -107,6 +140,8 @@
+ void inc_pop_before_smtp	(PrefsAccount 	*acc);
+ 
+ gboolean inc_is_active		(void);
++gboolean inc_is_running		(void);
++gboolean inc_is_running		(void);
+ 
+ void inc_cancel_all		(void);
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/src/main.c b/src/main.c
+--- a/src/main.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/main.c	2026-12-07 23:24:45.502377700 +0100
+@@ -321,8 +321,10 @@
+ 
+ static void claws_gtk_idle(void) 
+ {
+-	while(gtk_events_pending()) {
+-		gtk_main_iteration();
++	if (!gtkut_w32_in_modal_loop()) {
++		while(gtk_events_pending()) {
++			gtk_main_iteration();
++		}
+ 	}
+ 	g_usleep(50000);
+ }
+@@ -1044,6 +1046,9 @@
+ 	reset_statistics();
+ 	
+ 	gtk_init(&argc, &argv);
++#ifdef G_OS_WIN32
++	gtkut_w32_modal_hook_init();
++#endif
+ 
+ #ifdef HAVE_NETWORKMANAGER_SUPPORT
+ 	went_offline_nm = FALSE;
+@@ -2214,6 +2219,15 @@
+ 	}
+ 	sc_exiting = TRUE;
+ 	debug_print("exiting\n");
++
++	/* retrieval runs in the background now: stop it cleanly so that
++	 * received mail gets filtered and UIDL lists are written */
++	if (inc_is_running()) {
++		debug_print("cancelling running retrieval before exit\n");
++		inc_cancel_all();
++		while (inc_is_running())
++			gtk_main_iteration();
++	}
+ 	if (compose_get_compose_list()) {
+ 		if (!draft_all_messages()) {
+ 			main_window_popup(mainwin);
+@@ -2368,20 +2382,30 @@
+ 	}
+ #else
+         HANDLE hmutex;
+-
+-        hmutex = CreateMutexA(NULL, FALSE, "ClawsMail");
++        /* CLAWS_LOCK_PORT lets a second, independent instance run (e.g. a
++         * test profile) without talking to the user's running instance */
++        const gchar *port_env = g_getenv("CLAWS_LOCK_PORT");
++        gint lock_port = port_env ? atoi(port_env) : 0;
++        gchar *mutex_name;
++
++        if (lock_port <= 1024 || lock_port > 65535)
++                lock_port = 50216;
++        mutex_name = lock_port == 50216 ? g_strdup("ClawsMail")
++                                        : g_strdup_printf("ClawsMail-%d", lock_port);
++        hmutex = CreateMutexA(NULL, FALSE, mutex_name);
++        g_free(mutex_name);
+         if (!hmutex) {
+                 debug_print("cannot create Mutex\n");
+                 return -1;
+         }
+         if (GetLastError() != ERROR_ALREADY_EXISTS) {
+-                sock = fd_open_inet(50216);
++                sock = fd_open_inet(lock_port);
+                 if (sock < 0)
+                         return 0;
+                 return sock;
+         }
+ 
+-        sock = fd_connect_inet(50216);
++        sock = fd_connect_inet(lock_port);
+         if (sock < 0)
+                 return -1;
+ #endif
+diff -ruN -x '*.orig' -x '*.rej' a/src/mainwindow.c b/src/mainwindow.c
+--- a/src/mainwindow.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/mainwindow.c	2026-12-07 23:32:31.881413600 +0100
+@@ -3166,7 +3166,10 @@
+ 	SET_SENSITIVE("Menu/File/SaveAs", M_TARGET_EXIST);
+ 	SET_SENSITIVE("Menu/File/SavePartAs", M_MSG_DISPLAYED);
+ 	SET_SENSITIVE("Menu/File/Print", M_TARGET_EXIST);
+-	SET_SENSITIVE("Menu/File/Exit", M_UNLOCKED);
++	/* mail retrieval runs in the background and locks the window for its
++	 * whole duration; exiting cancels it cleanly, so allow it then */
++	cm_menu_set_sensitive_full(mainwin->ui_manager, "Menu/File/Exit",
++		(mainwin->lock_count == 0 || inc_is_running()) && !claws_is_starting());
+ 
+ 	SET_SENSITIVE("Menu/Edit/Copy", M_MSG_DISPLAYED);
+ 	SET_SENSITIVE("Menu/Edit/SelectAll", M_TARGET_EXIST);
+@@ -3929,7 +3932,7 @@
+ 
+ 	hooks_invoke(MAIN_WINDOW_CLOSE, &close_allowed);
+ 
+-	if (close_allowed && mainwin->lock_count == 0)
++	if (close_allowed && (mainwin->lock_count == 0 || inc_is_running()))
+ 		app_exit_cb(NULL, data);
+ 
+ 	return TRUE;
+diff -ruN -x '*.orig' -x '*.rej' a/src/messageview.c b/src/messageview.c
+--- a/src/messageview.c	2026-09-03 06:24:26.000000000 +0200
++++ b/src/messageview.c	2026-12-08 17:04:11.479461100 +0100
+@@ -763,10 +763,69 @@
+ {
+ 	return messageview_create_with_new_window_visible(mainwin, TRUE);
+ }
++static gboolean messageview_text_pressed(GtkWidget *widget, GdkEventButton *event,
++					 gpointer data)
++{
++	/* selecting in the message text: Ctrl+C copies that, not an old
++	 * header field selection */
++	headerview_unselect((HeaderView *)data);
++	return FALSE;
++}
++
++static void messageview_align_date(MessageView *messageview)
++{
++	GtkWidget *date, *row, *text;
++	gint x, y, margin;
++
++	if (!messageview->headerview || !messageview->mimeview ||
++	    !messageview->mimeview->textview)
++		return;
++	date = messageview->headerview->date_body_label;
++	text = messageview->mimeview->textview->text;
++	if (!date || !text || !gtk_widget_get_mapped(text))
++		return;
++	row = gtk_widget_get_parent(date);
++	if (!row || !gtk_widget_get_mapped(row))
++		return;
++	/* right edge of the text window, in the coordinates of the header row */
++	if (!gtk_widget_translate_coordinates(text, row,
++			gtk_widget_get_allocated_width(text), 0, &x, &y))
++		return;
++	margin = gtk_widget_get_allocated_width(row) - x;
++	margin = CLAMP(margin, 0, 200);
++	if (gtk_widget_get_margin_end(date) != margin)
++		gtk_widget_set_margin_end(date, margin);
++	/* the row above (To:, Delivered to:) uses the same width */
++	if (messageview->headerview->deliv_body_label &&
++	    gtk_widget_get_margin_end(messageview->headerview->deliv_body_label) != margin)
++		gtk_widget_set_margin_end(messageview->headerview->deliv_body_label, margin);
++}
++
++static void messageview_align_date_cb(GtkWidget *widget, GdkRectangle *alloc,
++				      gpointer data)
++{
++	messageview_align_date((MessageView *)data);
++}
++
+ void messageview_init(MessageView *messageview)
+ {
+ 	headerview_init(messageview->headerview);
+ 	mimeview_init(messageview->mimeview);
++	if (messageview->mimeview->textview && messageview->mimeview->textview->text)
++		g_signal_connect(messageview->mimeview->textview->text,
++				 "button-press-event",
++				 G_CALLBACK(messageview_text_pressed),
++				 messageview->headerview);
++	if (messageview->mimeview->textview && messageview->mimeview->textview->text &&
++	    messageview->headerview && messageview->headerview->date_body_label) {
++		g_signal_connect_after(messageview->mimeview->textview->text,
++				 "size-allocate",
++				 G_CALLBACK(messageview_align_date_cb), messageview);
++		g_signal_connect_after(gtk_widget_get_parent(
++				 messageview->headerview->date_body_label),
++				 "size-allocate",
++				 G_CALLBACK(messageview_align_date_cb), messageview);
++	}
+ 	/*messageview_set_font(messageview);*/
+ 
+ 	noticeview_hide(messageview->noticeview);
+@@ -1756,6 +1815,10 @@
+ 			return;
+ 	}
+ 
++	/* a field selected in the header pane (From, Subject, Date...) */
++	if (headerview_copy_selection(messageview->headerview))
++		return;
++
+ 	text = messageview_get_selection(messageview);
+ 	if (text) {
+ 		gtk_clipboard_set_text(
+diff -ruN -x '*.orig' -x '*.rej' a/src/mh.c b/src/mh.c
+--- a/src/mh.c	2026-09-03 14:18:10.000000000 +0200
++++ b/src/mh.c	2026-12-07 18:16:09.558614100 +0100
+@@ -420,10 +420,18 @@
+ 	GSList *cur;
+ 	MsgFileInfo *fileinfo;
+ 	FolderItemPrefs *prefs;
++	gboolean need_scan;
++	time_t last_mtime;
+ 
+ 	cm_return_val_if_fail(dest != NULL, -1);
+ 	cm_return_val_if_fail(file_list != NULL, -1);
+ 
++	/* like mh_copy_msgs(): if the folder was up to date before, remember
++	 * the new mtime afterwards so that delivering mail does not force a
++	 * full rescan of the folder (the caller updates the cache itself) */
++	need_scan = mh_scan_required(folder, dest);
++	last_mtime = dest->mtime;
++
+ 	if (dest->last_num < 0) {
+ 		mh_get_last_num(folder, dest);
+ 		if (dest->last_num < 0) return -1;
+@@ -462,6 +470,9 @@
+ 	if (prefs_common.mh_compat_mode)
+ 		mh_write_sequences(dest, TRUE);
+ 
++	if (dest->mtime == last_mtime && !need_scan)
++		mh_set_mtime(folder, dest);
++
+ 	return dest->last_num;
+ }
+ 
+@@ -764,20 +775,24 @@
+ 	g_free(path);
+ 	fi = g_file_query_info(f, "standard::size,time::modified",
+ 			G_FILE_QUERY_INFO_NONE, NULL, &error);
++	g_object_unref(f);
+ 	if (error != NULL) {
+-		g_warning(error->message);
++		g_warning("%s", error->message);
+ 		g_error_free(error);
+-		g_object_unref(f);
+ 		return TRUE;
+ 	}
+ 
+-	g_file_info_get_modification_time(fi, &tv);
+-	if (msginfo->size != g_file_info_get_size(fi) || (
+-			(msginfo->mtime - tv.tv_sec != 0) &&
+-			abs(msginfo->mtime - tv.tv_sec) != 3600)) {
+-		g_error_free(error);
+-		g_object_unref(f);
+-		return TRUE;
++	{
++		gboolean changed;
++		gint64 diff;
++
++		g_file_info_get_modification_time(fi, &tv);
++		diff = (gint64)msginfo->mtime - (gint64)tv.tv_sec;
++		changed = (msginfo->size != g_file_info_get_size(fi)) ||
++			  (diff != 0 && diff != 3600 && diff != -3600);
++		g_object_unref(fi);
++		if (changed)
++			return TRUE;
+ 	}
+ #else
+ 	r = g_stat(path, &s);
+diff -ruN -x '*.orig' -x '*.rej' a/src/msgcache.c b/src/msgcache.c
+--- a/src/msgcache.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/msgcache.c	2026-12-07 18:12:13.380032300 +0100
+@@ -1239,13 +1239,23 @@
+ 		g_free(new_tags);
+ 		return -1;
+ 	} else {
+-		/* switch files */
+-		if (cache_file)
+-			move_file(new_cache, cache_file, TRUE);
+-		if (mark_file)
+-			move_file(new_mark, mark_file, TRUE);
+-		if (tags_file)
+-			move_file(new_tags, tags_file, TRUE);
++		/* switch files; on failure keep the item dirty so the
++		 * cache is written again later instead of being lost */
++		gint move_err = 0;
++
++		if (cache_file && move_file(new_cache, cache_file, TRUE) < 0)
++			move_err = -1;
++		if (mark_file && move_file(new_mark, mark_file, TRUE) < 0)
++			move_err = -1;
++		if (tags_file && move_file(new_tags, tags_file, TRUE) < 0)
++			move_err = -1;
++		if (move_err < 0) {
++			g_warning("msgcache_write: could not replace cache files");
++			g_free(new_cache);
++			g_free(new_mark);
++			g_free(new_tags);
++			return -1;
++		}
+ 		cache->last_access = time(NULL);
+ 	}
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/src/plugins/notification/notification_popup.c b/src/plugins/notification/notification_popup.c
+--- a/src/plugins/notification/notification_popup.c	2025-03-26 22:16:38.000000000 +0100
++++ b/src/plugins/notification/notification_popup.c	2026-12-07 18:13:31.569657500 +0100
+@@ -190,11 +190,8 @@
+ 
+   G_UNLOCK(popup);
+ 
+-#ifndef HAVE_LIBNOTIFY
+-  /* GUI update */
+-  while(gtk_events_pending())
+-    gtk_main_iteration();
+-#endif /* !HAVE_LIBNOTIFY */
++  /* no nested main loop here: this runs from folder update hooks while
++   * mail is being filtered; the popup is drawn on the next iteration */
+ 
+ }
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/src/plugins/notification/notification_trayicon.c b/src/plugins/notification/notification_trayicon.c
+--- a/src/plugins/notification/notification_trayicon.c	2025-03-26 22:16:38.000000000 +0100
++++ b/src/plugins/notification/notification_trayicon.c	2026-12-08 10:23:30.471283400 +0100
+@@ -112,6 +112,713 @@
+ #endif
+ 
+ static GtkStatusIcon *trayicon;
++
++#ifdef G_OS_WIN32
++/* ------------------------------------------------------------------------
++ * Native Windows tray icon
++ *
++ * GtkStatusIcon registers its icon without a GUID and with a per-process
++ * counter id, so Windows 11 treats it as a new icon on every start and
++ * keeps it in the hidden overflow area.  Here the icon is registered with
++ * a fixed GUID (Windows remembers "always show" for it), re-added when
++ * Explorer restarts, scaled to the system tray size, and new mail is shown
++ * as a red letter.
++ * ------------------------------------------------------------------------ */
++#include <windows.h>
++#include <shellapi.h>
++#include <gdk/gdkwin32.h>
++#include "compose.h"
++#include "logwindow.h"
++#include "hooks.h"
++
++#define W32TRAY_MSG	(WM_APP + 0x51)
++
++/* {6F2C3A1E-9B4D-4C7A-8E21-5D3F7A901B44} */
++static const GUID w32tray_guid =
++	{ 0x6f2c3a1e, 0x9b4d, 0x4c7a, { 0x8e, 0x21, 0x5d, 0x3f, 0x7a, 0x90, 0x1b, 0x44 } };
++
++typedef struct _W32Tray {
++	HWND hwnd;
++	HICON hicon;
++	gboolean use_guid;
++	gboolean added;
++	gunichar2 tip[128];
++} W32Tray;
++
++static W32Tray *w32tray = NULL;
++static UINT w32tray_taskbar_created = 0;
++static HICON w32tray_hicons[4];
++static gulong w32tray_err_hook_id;
++static void w32tray_state_free(void);
++static gboolean w32tray_err_hook(gpointer source, gpointer data);
++static void w32tray_show_menu(HWND hwnd);
++static gboolean w32tray_window_was_active(void);
++static void w32tray_hook_active(void);
++static void app_exit_cb(MainWindow *mainwin, guint action, GtkWidget *widget);
++
++static void w32tray_error_ack(void);
++
++static gboolean w32tray_activate_idle(gpointer data)
++{
++	MainWindow *mainwin = mainwindow_get_mainwindow();
++	GdkWindow *gw;
++
++	w32tray_error_ack();
++	if (!mainwin)
++		return G_SOURCE_REMOVE;
++	gw = gtk_widget_get_window(mainwin->window);
++
++	/* like the taskbar button: in front -> minimize, else bring back */
++	if (gtk_widget_get_visible(mainwin->window) && gw &&
++	    !(gdk_window_get_state(gw) & GDK_WINDOW_STATE_ICONIFIED) &&
++	    w32tray_window_was_active()) {
++		gtk_window_iconify(GTK_WINDOW(mainwin->window));
++		return G_SOURCE_REMOVE;
++	}
++	if (gw && (gdk_window_get_state(gw) & GDK_WINDOW_STATE_ICONIFIED))
++		gtk_window_deiconify(GTK_WINDOW(mainwin->window));
++	main_window_popup(mainwin);
++	return G_SOURCE_REMOVE;
++}
++
++/* menu at the mouse position (popup_at_pointer needs a GDK event, which
++ * a tray click does not have) */
++static void w32tray_menu_pos(GtkMenu *menu, gint *x, gint *y,
++			     gboolean *push_in, gpointer data)
++{
++	POINT pt;
++	gint scale = gtk_widget_get_scale_factor(GTK_WIDGET(menu));
++
++	GetCursorPos(&pt);
++	if (scale < 1)
++		scale = 1;
++	*x = pt.x / scale;
++	*y = pt.y / scale;
++	*push_in = TRUE;
++}
++
++static gboolean w32tray_popup_idle(gpointer data)
++{
++	notification_trayicon_on_popup_menu(NULL, 3, GDK_CURRENT_TIME, NULL);
++	return G_SOURCE_REMOVE;
++}
++
++static void w32tray_fill(NOTIFYICONDATAW *nid, UINT flags)
++{
++	memset(nid, 0, sizeof(*nid));
++	nid->cbSize = sizeof(*nid);
++	nid->hWnd = w32tray->hwnd;
++	nid->uFlags = flags;
++	if (w32tray->use_guid) {
++		nid->uFlags |= NIF_GUID;
++		nid->guidItem = w32tray_guid;
++	} else {
++		nid->uID = 1;
++	}
++}
++
++static void w32tray_add(void)
++{
++	NOTIFYICONDATAW nid;
++
++	w32tray_fill(&nid, NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
++	nid.uCallbackMessage = W32TRAY_MSG;
++	nid.hIcon = w32tray->hicon;
++	memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip) < sizeof(w32tray->tip) ?
++	       sizeof(nid.szTip) : sizeof(w32tray->tip));
++
++	w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
++	if (!w32tray->added && w32tray->use_guid) {
++		/* stale registration (e.g. after a crash): remove and retry */
++		NOTIFYICONDATAW del;
++		w32tray_fill(&del, 0);
++		Shell_NotifyIconW(NIM_DELETE, &del);
++		w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
++	}
++	if (!w32tray->added && w32tray->use_guid) {
++		/* the GUID is bound to the exe path; if it was registered from
++		 * another location, fall back to a plain id */
++		debug_print("Notification plugin: tray GUID rejected, using id\n");
++		w32tray->use_guid = FALSE;
++		w32tray_fill(&nid, NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
++		nid.uCallbackMessage = W32TRAY_MSG;
++		nid.hIcon = w32tray->hicon;
++		memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip));
++		w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
++	}
++	debug_print("Notification plugin: tray icon add: %s (guid %d, err %lu)\n",
++		    w32tray->added ? "ok" : "FAILED", w32tray->use_guid, GetLastError());
++	if (w32tray->added) {
++		nid.uVersion = NOTIFYICON_VERSION_4;
++		Shell_NotifyIconW(NIM_SETVERSION, &nid);
++	}
++}
++
++static LRESULT CALLBACK w32tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
++{
++	if (msg == W32TRAY_MSG) {
++		switch (LOWORD(lp)) {
++		case NIN_SELECT:
++		case NIN_KEYSELECT:
++			g_idle_add(w32tray_activate_idle, NULL);
++			return 0;
++		case WM_CONTEXTMENU:
++			w32tray_show_menu(hwnd);
++			return 0;
++		}
++		return 0;
++	}
++	if (w32tray_taskbar_created && msg == w32tray_taskbar_created) {
++		/* Explorer restarted: register again */
++		if (w32tray)
++			w32tray_add();
++		return 0;
++	}
++	return DefWindowProcW(hwnd, msg, wp, lp);
++}
++
++/* 32-bit ARGB icon from a pixbuf (GTK3 no longer exports a helper) */
++static HICON w32tray_pixbuf_to_hicon(GdkPixbuf *pixbuf)
++{
++	GdkPixbuf *rgba = gdk_pixbuf_get_has_alpha(pixbuf) ? g_object_ref(pixbuf)
++				: gdk_pixbuf_add_alpha(pixbuf, FALSE, 0, 0, 0);
++	gint w = gdk_pixbuf_get_width(rgba), h = gdk_pixbuf_get_height(rgba);
++	gint rs = gdk_pixbuf_get_rowstride(rgba);
++	const guchar *src = gdk_pixbuf_get_pixels(rgba);
++	BITMAPV5HEADER bi;
++	ICONINFO ii;
++	HDC hdc;
++	HBITMAP color, mask;
++	guchar *bits = NULL;
++	HICON icon = NULL;
++	gint x, y;
++
++	memset(&bi, 0, sizeof(bi));
++	bi.bV5Size = sizeof(bi);
++	bi.bV5Width = w;
++	bi.bV5Height = -h;		/* top-down */
++	bi.bV5Planes = 1;
++	bi.bV5BitCount = 32;
++	bi.bV5Compression = BI_BITFIELDS;
++	bi.bV5RedMask = 0x00ff0000;
++	bi.bV5GreenMask = 0x0000ff00;
++	bi.bV5BlueMask = 0x000000ff;
++	bi.bV5AlphaMask = 0xff000000;
++
++	hdc = GetDC(NULL);
++	color = CreateDIBSection(hdc, (BITMAPINFO *)&bi, DIB_RGB_COLORS,
++				 (void **)&bits, NULL, 0);
++	ReleaseDC(NULL, hdc);
++	if (!color || !bits) {
++		g_object_unref(rgba);
++		return NULL;
++	}
++	for (y = 0; y < h; y++) {
++		const guchar *p = src + y * rs;
++		guchar *q = bits + y * w * 4;
++		for (x = 0; x < w; x++, p += 4, q += 4) {
++			q[0] = p[2]; q[1] = p[1]; q[2] = p[0]; q[3] = p[3];
++		}
++	}
++	mask = CreateBitmap(w, h, 1, 1, NULL);
++	memset(&ii, 0, sizeof(ii));
++	ii.fIcon = TRUE;
++	ii.hbmColor = color;
++	ii.hbmMask = mask;
++	icon = CreateIconIndirect(&ii);
++	DeleteObject(color);
++	DeleteObject(mask);
++	g_object_unref(rgba);
++	return icon;
++}
++
++/* scale to the tray size and convert */
++static HICON w32tray_hicon_from_pixbuf(GdkPixbuf *pixbuf)
++{
++	gint size = GetSystemMetrics(SM_CXSMICON);
++	GdkPixbuf *scaled;
++	HICON icon;
++
++	if (size <= 0)
++		size = 16;
++	if (gdk_pixbuf_get_width(pixbuf) != size)
++		scaled = gdk_pixbuf_scale_simple(pixbuf, size, size, GDK_INTERP_BILINEAR);
++	else
++		scaled = g_object_ref(pixbuf);
++	icon = w32tray_pixbuf_to_hicon(scaled);
++	g_object_unref(scaled);
++	return icon;
++}
++
++/* retrieval problems: same icons, only the envelope light red */
++static const char *tray_nomail_err_xpm[] = {
++"16 16 7 1",
++" 	c None",
++".	c #8A2A2A",
++"+	c #E07070",
++"@	c #F0A0A0",
++"#	c #F8C8C8",
++"$	c #FFE0E0",
++"%	c #B04848",
++"                ",
++"                ",
++"                ",
++"    ........    ",
++"   .+@######.   ",
++"  .++@@@@@@@+.  ",
++" .++@@@@@@@@@+. ",
++"....@@@@@@@@....",
++".$@+.@@@@@@.++%.",
++".$@+.@@@@@@.++%.",
++".$@+.@@@@@@.++%.",
++".$@++......+++%.",
++".$@+++++++++++%.",
++".$@+++++++++++%.",
++" .@+++++++++++. ",
++"  ............  "};
++
++static const char *tray_unreadmail_err_xpm[] = {
++"16 16 10 1",
++" 	c None",
++".	c #000000",
++"+	c #FFFFFF",
++"@	c #808080",
++"#	c #FF0000",
++"$	c #8A2A2A",
++"%	c #F0A0A0",
++"&	c #E07070",
++"*	c #B04848",
++"=	c #FFE0E0",
++"                ",
++"                ",
++" .............. ",
++" .++++++++++++. ",
++" .+@@@@++++##+. ",
++" .+++++++++##+. ",
++" .++++++++++++. ",
++"$$$$++@@@@++$$$$",
++"$=%&$++++++$&&*$",
++"$=%&$+++@@+$&&*$",
++"$=%&$++++++$&&*$",
++"$=%&&$$$$$$&&&*$",
++"$=%&&&&&&&&&&&*$",
++"$=%&&&&&&&&&&&*$",
++" $%&&&&&&&&&&&$ ",
++"  $$$$$$$$$$$$  "};
++
++static gboolean w32tray_create(GdkPixbuf *pixbuf)
++{
++	static gboolean class_registered = FALSE;
++	HINSTANCE hinst = GetModuleHandleW(NULL);
++
++	if (!class_registered) {
++		WNDCLASSW wc;
++		memset(&wc, 0, sizeof(wc));
++		wc.lpfnWndProc = w32tray_wndproc;
++		wc.hInstance = hinst;
++		wc.lpszClassName = L"ClawsMailTrayWindow";
++		if (!RegisterClassW(&wc)) {
++			debug_print("Notification plugin: RegisterClassW failed (%lu)\n", GetLastError());
++			return FALSE;
++		}
++		class_registered = TRUE;
++		w32tray_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
++	}
++
++	w32tray = g_new0(W32Tray, 1);
++	/* a hidden top-level window (not message-only) also receives the
++	 * broadcast TaskbarCreated message */
++	w32tray->hwnd = CreateWindowExW(0, L"ClawsMailTrayWindow", L"Claws Mail tray",
++					0, 0, 0, 0, 0, NULL, NULL, hinst, NULL);
++	if (!w32tray->hwnd) {
++		debug_print("Notification plugin: tray window failed (%lu)\n", GetLastError());
++		g_free(w32tray);
++		w32tray = NULL;
++		return FALSE;
++	}
++	w32tray->use_guid = TRUE;
++	w32tray->hicon = w32tray_hicon_from_pixbuf(pixbuf);
++	if (!w32tray_err_hook_id)
++		w32tray_err_hook_id = hooks_register_hook(INC_ERRORS_HOOKLIST,
++							  w32tray_err_hook, NULL);
++	wcscpy((wchar_t *)w32tray->tip, L"Claws Mail");
++	w32tray_add();
++	return TRUE;
++}
++
++static void w32tray_destroy(void)
++{
++	NOTIFYICONDATAW nid;
++
++	if (!w32tray)
++		return;
++	if (w32tray->added) {
++		w32tray_fill(&nid, 0);
++		Shell_NotifyIconW(NIM_DELETE, &nid);
++	}
++	if (w32tray->hicon && w32tray->hicon != w32tray_hicons[0] &&
++	    w32tray->hicon != w32tray_hicons[1] &&
++	    w32tray->hicon != w32tray_hicons[2] &&
++	    w32tray->hicon != w32tray_hicons[3])
++		DestroyIcon(w32tray->hicon);
++	DestroyWindow(w32tray->hwnd);
++	w32tray_state_free();
++	g_free(w32tray);
++	w32tray = NULL;
++}
++
++static void w32tray_set_tooltip(const gchar *text)
++{
++	NOTIFYICONDATAW nid;
++	gunichar2 *w;
++	glong len = 0;
++
++	if (!w32tray)
++		return;
++	w = g_utf8_to_utf16(text, -1, NULL, &len, NULL);
++	memset(w32tray->tip, 0, sizeof(w32tray->tip));
++	if (w) {
++		memcpy(w32tray->tip, w, MIN(len, 127) * sizeof(gunichar2));
++		g_free(w);
++	}
++	if (!w32tray->added)
++		return;
++	w32tray_fill(&nid, NIF_TIP | NIF_SHOWTIP);
++	memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip));
++	Shell_NotifyIconW(NIM_MODIFY, &nid);
++}
++/* --- icon state: closed envelope (nothing unread) / open envelope with
++ * letter (unread or new); after retrieval problems the envelope is light
++ * red until an error-free run.  New mail: blink 3 s.  Problems: blink
++ * until seen (problem window closed, click on the icon, menu). --- */
++#define W32TRAY_ICON(unread, err) (((unread) ? 1 : 0) | ((err) ? 2 : 0))
++static HICON w32tray_hicons[4] = { NULL, NULL, NULL, NULL };
++static GdkPixbuf *w32tray_winicons[4] = { NULL, NULL, NULL, NULL };
++static gboolean w32tray_unread = FALSE;
++static gboolean w32tray_error = FALSE;		/* envelope red */
++static gboolean w32tray_error_alarm = FALSE;	/* blinking, not yet seen */
++static gint w32tray_last_new = -1;
++static guint w32tray_blink_tag = 0;
++static gint w32tray_blink_phase = 0;
++static gint64 w32tray_blink_until = 0;
++static gulong w32tray_err_hook_id = 0;
++static gchar *w32tray_tip_base = NULL;
++static gint w32tray_shown = -1;
++
++static void w32tray_set_tooltip(const gchar *text);
++
++static void w32tray_load_icons(void)
++{
++	GdkPixbuf *pb[4];
++	gint i;
++
++	if (w32tray_hicons[0])
++		return;
++	pb[0] = g_object_ref(notification_pixbuf_get(NOTIFICATION_TRAYICON_NOMAIL));
++	pb[1] = g_object_ref(notification_pixbuf_get(NOTIFICATION_TRAYICON_UNREADMAIL));
++	pb[2] = gdk_pixbuf_new_from_xpm_data(tray_nomail_err_xpm);
++	pb[3] = gdk_pixbuf_new_from_xpm_data(tray_unreadmail_err_xpm);
++	for (i = 0; i < 4; i++) {
++		if (!pb[i])
++			pb[i] = g_object_ref(pb[i & 1]);
++		w32tray_hicons[i] = w32tray_hicon_from_pixbuf(pb[i]);
++		w32tray_winicons[i] = gdk_pixbuf_scale_simple(pb[i], 32, 32,
++							      GDK_INTERP_BILINEAR);
++		g_object_unref(pb[i]);
++	}
++}
++
++static void w32tray_show(gint which)
++{
++	NOTIFYICONDATAW nid;
++	MainWindow *mainwin;
++
++	if (!w32tray || which == w32tray_shown)
++		return;
++	w32tray_load_icons();
++	w32tray_shown = which;
++
++	w32tray_fill(&nid, NIF_ICON);
++	nid.hIcon = w32tray_hicons[which];
++	if (!w32tray->added || !Shell_NotifyIconW(NIM_MODIFY, &nid)) {
++		w32tray->hicon = w32tray_hicons[which];
++		w32tray_add();
++	}
++	/* same icon in the taskbar */
++	mainwin = mainwindow_get_mainwindow();
++	if (mainwin && mainwin->window)
++		gtk_window_set_icon(GTK_WINDOW(mainwin->window),
++				    w32tray_winicons[which]);
++}
++
++static void w32tray_show_steady(void)
++{
++	w32tray_show(W32TRAY_ICON(w32tray_unread, w32tray_error));
++}
++
++static gboolean w32tray_blink_cb(gpointer data)
++{
++	gboolean newmail = g_get_monotonic_time() <= w32tray_blink_until;
++
++	if (!newmail && !w32tray_error_alarm) {
++		w32tray_blink_tag = 0;
++		w32tray_show_steady();
++		return G_SOURCE_REMOVE;
++	}
++	w32tray_blink_phase ^= 1;
++	if (newmail)	/* letter in and out */
++		w32tray_show(W32TRAY_ICON(w32tray_blink_phase, w32tray_error));
++	else		/* envelope red and normal */
++		w32tray_show(W32TRAY_ICON(w32tray_unread, w32tray_blink_phase));
++	return G_SOURCE_CONTINUE;
++}
++
++static void w32tray_start_blink(gint64 duration_us)
++{
++	gint64 until = g_get_monotonic_time() + duration_us;
++
++	if (duration_us > 0 && until > w32tray_blink_until)
++		w32tray_blink_until = until;
++	if (!w32tray_blink_tag)
++		w32tray_blink_tag = g_timeout_add(500, w32tray_blink_cb, NULL);
++}
++
++static void w32tray_update_tooltip(void)
++{
++	gchar *tip;
++
++	if (w32tray_error)
++		tip = g_strdup_printf("%s\n%s", w32tray_tip_base ? w32tray_tip_base : "Claws Mail",
++				      _("Problems while retrieving mail - see log"));
++	else
++		tip = g_strdup(w32tray_tip_base ? w32tray_tip_base : "Claws Mail");
++	w32tray_set_tooltip(tip);
++	g_free(tip);
++}
++
++static void w32tray_update_state(gint new_msgs, gint unread_msgs)
++{
++	w32tray_hook_active();
++	w32tray_unread = (new_msgs > 0 || unread_msgs > 0);
++	if (w32tray_last_new >= 0 && new_msgs > w32tray_last_new)
++		w32tray_start_blink(3 * G_USEC_PER_SEC);	/* new mail */
++	w32tray_last_new = new_msgs;
++	if (!w32tray_blink_tag)
++		w32tray_show_steady();
++}
++
++static gchar *w32tray_err_text = NULL;
++
++/* the problems were seen (report / log shown, icon clicked): back to the
++ * normal icon; the problem lines stay in the tray menu */
++static void w32tray_error_ack(void)
++{
++	if (!w32tray_error_alarm && !w32tray_error)
++		return;
++	w32tray_error_alarm = FALSE;
++	w32tray_error = FALSE;
++	w32tray_update_tooltip();
++	if (!w32tray_blink_tag)
++		w32tray_show_steady();
++}
++
++static gboolean w32tray_err_hook(gpointer source, gpointer data)
++{
++	IncErrorsHookData *hd = (IncErrorsHookData *)source;
++	gboolean had_errors = hd ? hd->had_errors : FALSE;
++
++	if (hd && hd->acknowledged) {
++		w32tray_error_ack();
++		return FALSE;
++	}
++	g_free(w32tray_err_text);
++	w32tray_err_text = (hd && hd->text) ? g_strdup(hd->text) : NULL;
++	w32tray_error = had_errors;
++	w32tray_error_alarm = had_errors;
++	if (had_errors)
++		w32tray_start_blink(0);	/* until seen / fixed */
++	else if (!w32tray_blink_tag)
++		w32tray_show_steady();
++	w32tray_update_tooltip();
++	return FALSE;
++}
++
++
++/* --- main window activity (to decide minimize vs. restore on click; the
++ * click itself already moved the focus to the taskbar) --- */
++static gint64 w32tray_inactive_since = 0;
++static gboolean w32tray_active_hooked = FALSE;
++
++static void w32tray_active_changed(GObject *obj, GParamSpec *pspec, gpointer data)
++{
++	if (gtk_window_is_active(GTK_WINDOW(obj)))
++		w32tray_inactive_since = 0;
++	else
++		w32tray_inactive_since = g_get_monotonic_time();
++}
++
++static void w32tray_log_shown(GtkWidget *widget, gpointer data)
++{
++	w32tray_error_ack();
++}
++
++static void w32tray_hook_active(void)
++{
++	MainWindow *mainwin = mainwindow_get_mainwindow();
++
++	if (w32tray_active_hooked || !mainwin || !mainwin->window)
++		return;
++	g_signal_connect(mainwin->window, "notify::is-active",
++			 G_CALLBACK(w32tray_active_changed), NULL);
++	/* log opened from anywhere (main menu too) = problems seen */
++	if (mainwin->logwin && mainwin->logwin->window)
++		g_signal_connect(mainwin->logwin->window, "show",
++				 G_CALLBACK(w32tray_log_shown), NULL);
++	w32tray_active_hooked = TRUE;
++}
++
++static gboolean w32tray_window_was_active(void)
++{
++	MainWindow *mainwin = mainwindow_get_mainwindow();
++
++	if (!mainwin)
++		return FALSE;
++	if (gtk_window_is_active(GTK_WINDOW(mainwin->window)))
++		return TRUE;
++	return w32tray_inactive_since != 0 &&
++	       g_get_monotonic_time() - w32tray_inactive_since < 700 * 1000;
++}
++
++/* --- native context menu (a GTK menu needs a pointer grab, which from a
++ * tray click without GDK event got stuck and blocked all input) --- */
++enum {
++	W32M_GETMAIL = 1, W32M_COMPOSE, W32M_OFFLINE, W32M_LOG,
++	W32M_SHOW, W32M_EXIT, W32M_ERRLINE, W32M_ERRWIN
++};
++
++static void w32tray_menu_add(HMENU m, UINT flags, UINT id, const gchar *utf8)
++{
++	gunichar2 *w = g_utf8_to_utf16(utf8, -1, NULL, NULL, NULL);
++	AppendMenuW(m, flags, id, (LPCWSTR)w);
++	g_free(w);
++}
++
++static gboolean w32tray_menu_cmd_idle(gpointer data)
++{
++	MainWindow *mainwin = mainwindow_get_mainwindow();
++	gint cmd = GPOINTER_TO_INT(data);
++
++	if (!mainwin)
++		return G_SOURCE_REMOVE;
++	switch (cmd) {
++	case W32M_GETMAIL:
++		inc_all_account_mail_cb(mainwin, 0, NULL);
++		break;
++	case W32M_COMPOSE:
++		compose_mail_cb(mainwin, 0, NULL);
++		break;
++	case W32M_OFFLINE:
++		main_window_toggle_work_offline(mainwin,
++			!prefs_common_get_prefs()->work_offline, TRUE);
++		break;
++	case W32M_LOG:
++		w32tray_error_ack();
++		if (mainwin->logwin)
++			log_window_show(mainwin->logwin);
++		break;
++	case W32M_ERRLINE:
++	case W32M_ERRWIN:
++		w32tray_error_ack();
++		inc_show_last_errors();
++		break;
++	case W32M_SHOW:
++		w32tray_error_ack();
++		main_window_popup(mainwin);
++		break;
++	case W32M_EXIT:
++		/* allowed while mail is being retrieved: exit cancels it */
++		app_exit_cb(mainwin, 0, NULL);
++		break;
++	}
++	return G_SOURCE_REMOVE;
++}
++
++static void w32tray_show_menu(HWND hwnd)
++{
++	HMENU m = CreatePopupMenu();
++	POINT pt;
++	UINT cmd;
++
++	if (!m)
++		return;
++	if (w32tray_err_text && *w32tray_err_text) {
++		gchar **lines = g_strsplit(w32tray_err_text, "\n", -1);
++		gint i, n = 0;
++
++		w32tray_menu_add(m, MF_STRING | MF_GRAYED, 0,
++				 _("Last retrieval problems:"));
++		for (i = 0; lines[i] && n < 12; i++) {
++			gchar *line;
++			if (!*lines[i])
++				continue;
++			line = g_utf8_strlen(lines[i], -1) > 90 ?
++				g_strdup_printf("%.*s...", (int)(g_utf8_offset_to_pointer(lines[i], 87) - lines[i]), lines[i]) :
++				g_strdup(lines[i]);
++			w32tray_menu_add(m, MF_STRING, W32M_ERRLINE, line);
++			g_free(line);
++			n++;
++		}
++		g_strfreev(lines);
++		w32tray_menu_add(m, MF_STRING, W32M_ERRWIN,
++				 _("Show problem report..."));
++		AppendMenuW(m, MF_SEPARATOR, 0, NULL);
++	}
++	w32tray_menu_add(m, MF_STRING, W32M_GETMAIL, _("Get mail"));
++	w32tray_menu_add(m, MF_STRING, W32M_COMPOSE, _("New message"));
++	w32tray_menu_add(m, MF_STRING | (prefs_common_get_prefs()->work_offline ? MF_CHECKED : 0),
++			 W32M_OFFLINE, _("Work offline"));
++	w32tray_menu_add(m, MF_STRING, W32M_LOG, _("Show log"));
++	AppendMenuW(m, MF_SEPARATOR, 0, NULL);
++	w32tray_menu_add(m, MF_STRING, W32M_SHOW, _("Show Claws Mail"));
++	w32tray_menu_add(m, MF_STRING, W32M_EXIT, _("Exit"));
++	SetMenuDefaultItem(m, W32M_SHOW, FALSE);
++
++	GetCursorPos(&pt);
++	SetForegroundWindow(hwnd);	/* required, or the menu won't close */
++	cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
++			     pt.x, pt.y, 0, hwnd, NULL);
++	PostMessageW(hwnd, WM_NULL, 0, 0);
++	DestroyMenu(m);
++	if (cmd)
++		g_idle_add(w32tray_menu_cmd_idle, GINT_TO_POINTER(cmd));
++}
++
++static void w32tray_state_free(void)
++{
++	gint i;
++
++	if (w32tray_blink_tag) {
++		g_source_remove(w32tray_blink_tag);
++		w32tray_blink_tag = 0;
++	}
++	if (w32tray_err_hook_id) {
++		hooks_unregister_hook(INC_ERRORS_HOOKLIST, w32tray_err_hook_id);
++		w32tray_err_hook_id = 0;
++	}
++	for (i = 0; i < 4; i++) {
++		if (w32tray_hicons[i])
++			DestroyIcon(w32tray_hicons[i]);
++		w32tray_hicons[i] = NULL;
++		if (w32tray_winicons[i])
++			g_object_unref(w32tray_winicons[i]);
++		w32tray_winicons[i] = NULL;
++	}
++	w32tray_shown = -1;
++	w32tray_last_new = -1;
++}
++#endif /* G_OS_WIN32 */
++
++
+ static gboolean updating_menu = FALSE;
+ static GtkWidget *traymenu_popup;
+ static GtkWidget *focused_widget = NULL;
+@@ -229,11 +936,15 @@
+ 
+ void notification_trayicon_destroy(void)
+ {
++#ifdef G_OS_WIN32
++  w32tray_destroy();
++#else
+   if(trayicon) {
+     gtk_status_icon_set_visible(trayicon, FALSE);
+     g_object_unref(trayicon);
+     trayicon = NULL;
+   }
++#endif
+ }
+ 
+ void notification_update_trayicon()
+@@ -245,8 +956,10 @@
+   NotificationMsgCount count;
+   GSList *list;
+ 
+-  if(!notify_config.trayicon_enabled)
++  if(!notify_config.trayicon_enabled) {
++    debug_print("Notification plugin: trayicon disabled\n");
+     return;
++  }
+ 
+   if(notify_config.trayicon_folder_specific) {
+     guint id;
+@@ -260,14 +973,22 @@
+ 
+   notification_core_get_msg_count(list, &count);
+ 
++#ifdef G_OS_WIN32
++  if(!w32tray) {
++#else
+   if(!trayicon) {
++#endif
+ 
+ #ifdef NOTIFICATION_HOTKEYS
+     notification_hotkeys_update_bindings();
+ #endif
+ 
+     old_icon = notification_trayicon_create();
++#ifdef G_OS_WIN32
++    if(!w32tray) {
++#else
+     if(!trayicon) {
++#endif
+       debug_print("Notification plugin: Could not create trayicon\n");
+       return;
+     }
+@@ -277,7 +998,15 @@
+   buf = g_strdup_printf(_("New %d, Unread: %d, Total: %d"),
+ 			count.new_msgs, count.unread_msgs,
+ 			count.total_msgs);
++#ifdef G_OS_WIN32
++  g_free(w32tray_tip_base);
++  w32tray_tip_base = buf;		/* keeps ownership */
++  w32tray_update_tooltip();
++  w32tray_update_state(count.new_msgs, count.unread_msgs);
++  return;
++#else
+   gtk_status_icon_set_tooltip_text(trayicon, buf);
++#endif
+ 
+   g_free(buf);
+ 
+@@ -301,7 +1030,12 @@
+       notification_pixbuf_get(NOTIFICATION_TRAYICON_NOMAIL+offset);
+ 
+   if(new_icon != old_icon) {
++#ifdef G_OS_WIN32
++    /* new mail: red letter */
++    (void)new_icon;
++#else
+     gtk_status_icon_set_from_pixbuf(trayicon, new_icon);
++#endif
+     old_icon = new_icon;
+   }
+ }
+@@ -401,6 +1135,10 @@
+ 
+   notification_trayicon_destroy();
+ 
++#ifdef G_OS_WIN32
++  if (!w32tray_create(trayicon_nomail))
++    return NULL;
++#else
+   trayicon = gtk_status_icon_new_from_pixbuf(trayicon_nomail);
+ 
+   g_signal_connect(G_OBJECT(trayicon), "activate",
+@@ -409,6 +1147,7 @@
+ 		   G_CALLBACK(notification_trayicon_on_popup_menu), NULL);
+   g_signal_connect(G_OBJECT(trayicon), "size-changed",
+ 		   G_CALLBACK(notification_trayicon_on_size_changed), NULL);
++#endif
+ 
+   /* Popup-Menu */
+ 	action_group = cm_menu_create_action_group("SysTrayiconPopup", trayicon_popup_menu_entries,
+@@ -474,7 +1213,14 @@
+ 
+   updating_menu = FALSE;
+ 
++#ifdef G_OS_WIN32
++G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++  gtk_menu_popup(GTK_MENU(traymenu_popup), NULL, NULL, w32tray_menu_pos,
++                 NULL, 3, gtk_get_current_event_time());
++G_GNUC_END_IGNORE_DEPRECATIONS
++#else
+   gtk_menu_popup_at_pointer(GTK_MENU(traymenu_popup), NULL);
++#endif
+ }
+ 
+ static gboolean notification_trayicon_on_size_changed(GtkStatusIcon *icon,
+@@ -973,11 +1719,16 @@
+ 	gboolean is_available;
+ 	is_available = FALSE;
+ 
++#ifdef G_OS_WIN32
++	if(w32tray && w32tray->added)
++		is_available = TRUE;
++#else
+ 	if(trayicon) {
+ 		if(gtk_status_icon_is_embedded(trayicon) &&
+ 			 gtk_status_icon_get_visible(trayicon))
+ 			is_available = TRUE;
+ 	}
++#endif
+ 
+ 	return is_available;
+ }
+diff -ruN -x '*.orig' -x '*.rej' a/src/pop.c b/src/pop.c
+--- a/src/pop.c	2026-12-07 16:46:33.745591900 +0100
++++ b/src/pop.c	2026-12-08 12:38:02.265905800 +0100
+@@ -321,7 +321,10 @@
+ {
+ 	gint last;
+ 
+-	if (sscanf(msg, "%d", &last) == 0) {
++	/* the value comes from the server: a negative LAST made cur_msg
++	 * negative (out-of-bounds index into session->msg), and an empty
++	 * reply (sscanf() == EOF) left it uninitialised */
++	if (sscanf(msg, "%d", &last) != 1 || last < 0) {
+ 		log_warning(LOG_PROTOCOL, _("POP protocol error\n"));
+ 		session->error_val = PS_PROTOCOL;
+ 		return -1;
+diff -ruN -x '*.orig' -x '*.rej' a/src/prefs_common.c b/src/prefs_common.c
+--- a/src/prefs_common.c	2026-12-07 09:21:03.000000000 +0100
++++ b/src/prefs_common.c	2026-12-08 09:20:53.600758300 +0100
+@@ -984,6 +984,22 @@
+ 	{"io_timeout_secs", "60", &prefs_common.io_timeout_secs,
+ 	 P_INT, NULL, NULL, NULL},
+ #endif
++	{"inc_max_parallel", "4", &prefs_common.inc_max_parallel,
++	 P_INT, NULL, NULL, NULL},
++	{"inc_max_per_host", "2", &prefs_common.inc_max_per_host,
++	 P_INT, NULL, NULL, NULL},
++	{"inc_host_fail_threshold", "2", &prefs_common.inc_host_fail_threshold,
++	 P_INT, NULL, NULL, NULL},
++	{"inc_host_backoff_mins", "30", &prefs_common.inc_host_backoff_mins,
++	 P_INT, NULL, NULL, NULL},
++#ifdef G_OS_WIN32
++	/* off on Windows: the tray icon blinks instead, and a window shown
++	 * without activation can stall GTK's redraw until Alt-Tab */
++	{"inc_error_popup", "FALSE", &prefs_common.inc_error_popup,
++#else
++	{"inc_error_popup", "TRUE", &prefs_common.inc_error_popup,
++#endif
++	 P_BOOL, NULL, NULL, NULL},
+ 	{"hide_score", "-9999", &prefs_common.kill_score, P_INT,
+ 	 NULL, NULL, NULL},
+ 	{"important_score", "1", &prefs_common.important_score, P_INT,
+diff -ruN -x '*.orig' -x '*.rej' a/src/prefs_common.h b/src/prefs_common.h
+--- a/src/prefs_common.h	2026-12-07 09:21:03.000000000 +0100
++++ b/src/prefs_common.h	2026-12-08 09:20:53.602282100 +0100
+@@ -475,6 +475,12 @@
+ 	gboolean warn_queued_on_exit;
+ 
+ 	gint io_timeout_secs;
++	/* parallel POP3 retrieval (hidden prefs) */
++	gint inc_max_parallel;
++	gint inc_max_per_host;
++	gint inc_host_fail_threshold;
++	gint inc_host_backoff_mins;
++	gboolean inc_error_popup;
+ 
+ 	gboolean gtk_enable_accels;
+ 	
+diff -ruN -x '*.orig' -x '*.rej' a/src/textview.c b/src/textview.c
+--- a/src/textview.c	2026-08-14 13:49:01.000000000 +0200
++++ b/src/textview.c	2026-12-08 18:50:12.268478900 +0100
+@@ -2437,6 +2437,25 @@
+ 	if (messageview->mainwin)
+ 		summaryview = messageview->mainwin->summaryview;
+ 
++	/* textview_copy_own_selection */
++	if ((event->state & GDK_CONTROL_MASK) &&
++	    !(event->state & (GDK_SHIFT_MASK | GDK_MOD1_MASK)) &&
++	    (event->keyval == GDK_KEY_c || event->keyval == GDK_KEY_C ||
++	     event->keyval == GDK_KEY_Insert || event->keyval == GDK_KEY_KP_Insert)) {
++		GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(textview->text));
++
++		if (gtk_text_buffer_get_selection_bounds(buf, NULL, NULL)) {
++			gchar *sel = gtkut_text_view_get_selection(GTK_TEXT_VIEW(textview->text));
++
++			if (sel) {
++				gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
++						       sel, -1);
++				g_free(sel);
++			}
++			return TRUE;
++		}
++	}
++
+ 	switch (event->keyval) {
+ 	case GDK_KEY_Tab:
+ 	case GDK_KEY_Left:

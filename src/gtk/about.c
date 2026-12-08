@@ -686,6 +686,114 @@ static GtkWidget *about_create_child_page_release_notes(void)
 	return scrolledwin;
 }
 
+
+/* "This version": information about this modified Windows build */
+static GtkWidget *about_create_child_page_this_version(void)
+{
+	GtkWidget *scrolledwin, *text;
+	GtkTextBuffer *buffer;
+	GtkTextIter iter;
+	gchar *hdr;
+
+	scrolledwin = gtk_scrolled_window_new(NULL, NULL);
+	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolledwin),
+			GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+	gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scrolledwin),
+			GTK_SHADOW_IN);
+	text = gtk_text_view_new();
+	gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
+	gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD);
+	gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text), FALSE);
+	gtk_container_add(GTK_CONTAINER(scrolledwin), text);
+	buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text));
+	gtk_text_buffer_get_iter_at_offset(buffer, &iter, 0);
+
+	hdr = g_strdup_printf(_(
+		"Claws Mail %s – modified Windows build\n"
+		"Built: %s, GCC %s, GTK %d.%d.%d, GLib %d.%d.%d (MSYS2 UCRT64)\n"
+		"Made with AI assistance (\"vibecoded\" with Claude), based on the "
+		"official 4.4.1 source code.\n"
+		"\n"),
+		VERSION, __DATE__, __VERSION__,
+		gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
+		glib_major_version, glib_minor_version, glib_micro_version);
+	gtk_text_buffer_insert(buffer, &iter, hdr, -1);
+	g_free(hdr);
+
+	gtk_text_buffer_insert(buffer, &iter, _(
+		"NEW\n"
+		"• Mail is fetched in the background, the program stays usable.\n"
+		"• POP3 accounts are checked in parallel (default: 4 at a time, at most "
+		"2 per server).\n"
+		"• Servers that repeatedly fail are skipped by the automatic check for "
+		"30 minutes.\n"
+		"• Fetch errors no longer open windows: the envelope in the tray icon "
+		"turns light red and blinks until the problem report (tray icon context "
+		"menu) is shown, the log window is opened or the icon is clicked.\n"
+		"• The automatic check never asks for passwords in a modal dialog.\n"
+		"• Native Windows tray icon with a fixed identity (Windows 11 remembers "
+		"\"always show\"); icons: closed envelope / open envelope with letter, "
+		"blinking on new mail, native context menu, a click toggles the window "
+		"like the taskbar.\n"
+		"• The taskbar icon shows the same mail state.\n"
+		"• Header pane: Date next to the Subject; \"Delivered to:\" next to To: "
+		"shows the real delivery address set by the receiving server "
+		"(Envelope-To / Delivered-To) – exposes Bcc spam with a fake To:. The "
+		"right edge of Date and \"Delivered to:\" is aligned with the message "
+		"text window.\n"
+		"• Header pane: double-click on From/To/Subject/Date/Delivered to "
+		"selects the whole field and copies it; Ctrl+C copies a selection in the "
+		"header pane.\n"
+		"\n"), -1);
+	gtk_text_buffer_insert(buffer, &iter, _(
+		"BUG FIXES\n"
+		"• Connecting on Windows blocked the user interface (synchronous "
+		"DNS/connect, no timeout).\n"
+		"• TLS handshake: busy-wait loop and pthread_cancel replaced; real "
+		"timeout.\n"
+		"• Socket leak: failed connections left sockets open (hang on exit).\n"
+		"• STARTTLS: possible crash on abort, 100 % CPU while waiting.\n"
+		"• Memory leak in the folder scan (MH), needless full scans after every "
+		"delivery.\n"
+		"• Cache files are replaced atomically; write errors are detected.\n"
+		"• Quitting during a fetch filters and saves cleanly.\n"
+		"• Plugins of another Claws installation (shared configuration) are "
+		"replaced by this build's own; plugin paths are case-insensitive.\n"
+		"• Message list: column headers cut off after horizontal scrolling "
+		"(\"Fro\" instead of \"From\"); resizing a column in a non-maximized "
+		"window jumped to the right (mouse position in screen instead of list "
+		"coordinates).\n"
+		"• The spell checker did not find its dictionaries (enchant path).\n"
+		"• The mouse stayed captured after moving the window during a fetch.\n"
+		"• Ctrl+C in the message text did nothing after a background fetch had "
+		"refreshed the folder, and in a separate message window it copied from "
+		"the main window; the text view now copies its own selection.\n"
+		"• memmem() was missing on Windows (4.4.1 did not build).\n"
+		"\n"), -1);
+	gtk_text_buffer_insert(buffer, &iter, _(
+		"SECURITY\n"
+		"• On Windows, links from mails, HTML, PDF and invitations are only "
+		"opened for http(s), ftp(s), sftp, webcal(s) and mailto (before: any "
+		"scheme – file://\\\\server\\… leaked the Windows login hash, "
+		"search-ms:, ms-msdt: and others started programs); Unicode links arrive "
+		"unaltered.\n"
+		"• POP3: a negative or empty LAST reply from a server caused a memory "
+		"access outside the buffer.\n"
+		"\n"), -1);
+	gtk_text_buffer_insert(buffer, &iter, _(
+		"SETTINGS (in clawsrc, section [Common])\n"
+		"inc_max_parallel=4, inc_max_per_host=2, inc_host_fail_threshold=2, "
+		"inc_host_backoff_mins=30, inc_error_popup=0\n"
+		"Environment variable CLAWS_LOCK_PORT: own instance next to a running "
+		"one (e.g. for tests).\n"
+		"Language: follows the Windows display language; set LANG=en_US or "
+		"LANG=de_DE in the start script before claws-mail.exe to override it. "
+		"German header and column names: Configuration > Preferences > Other > "
+		"Miscellaneous > \"Translate header names\".\n"), -1);
+
+	return scrolledwin;
+}
+
 static GtkWidget *about_create_child_page_session_stats(void)
 {
 	GtkWidget *scrolledwin;
@@ -913,6 +1021,7 @@ static void about_create(void)
 	}
 
 	notebook_append_page(notebook, about_create_child_page_session_stats(), _("_Statistics"));
+	notebook_append_page(notebook, about_create_child_page_this_version(), "_Build");
 
 	gtk_widget_set_hexpand(notebook, TRUE);
 	gtk_widget_set_vexpand(notebook, TRUE);

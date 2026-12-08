@@ -5266,10 +5266,14 @@ gtk_cmclist_motion (GtkWidget      *widget,
 		GdkDisplay *display;
 		GdkSeat *seat;
 
+		/* relative to the list window like GtkCList's
+		 * gdk_window_get_pointer(clist_window); screen coordinates made
+		 * a column resize in a non-maximized window autoscroll to the
+		 * right (and broke vertical drag-autoscroll) */
 		display = gdk_window_get_display(event->window);
 		seat = gdk_display_get_default_seat(display);
-		gdk_device_get_position(gdk_seat_get_pointer(seat),
-				NULL, &x, &y);
+		gdk_window_get_device_position(clist->clist_window,
+				gdk_seat_get_pointer(seat), &x, &y, NULL);
     }
   else
     {
@@ -6229,15 +6233,18 @@ hadjustment_value_changed (GtkAdjustment *adjustment,
 
   dx = -value - clist->hoffset;
 
-  if (gtk_widget_get_realized (GTK_WIDGET(clist)))
-    gdk_window_scroll (clist->title_window, dx, 0);
-
-  /* adjust the column button's allocations */
-  for (i = 0; i < clist->columns; i++)
-    if (clist->column[i].button)
-      adjust_allocation (clist->column[i].button, dx);
-
   clist->hoffset = -value;
+
+  /* Re-allocate the title buttons (including their labels) at the new
+   * offset.  Only shifting the buttons' allocations (adjust_allocation)
+   * left the GTK3 labels at their old place, clipped by the moved button:
+   * after horizontal scrolling the titles read "Fro" instead of "From". */
+  if (gtk_widget_get_realized (GTK_WIDGET(clist)))
+    {
+      size_allocate_title_buttons (clist);
+      gdk_window_invalidate_rect (clist->title_window, NULL, TRUE);
+    }
+  (void)i;
 
   cr = gdk_cairo_create(clist->clist_window);
   cairo_dash_from_add_mode(clist, cr);

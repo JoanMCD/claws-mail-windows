@@ -83,6 +83,7 @@ gint sock_init				(void);
 gint sock_cleanup			(void);
 
 gint sock_set_io_timeout		(guint sec);
+guint sock_get_io_timeout		(void);
 
 gint sock_set_nonblocking_mode		(SockInfo *sock, gboolean nonblock);
 gboolean sock_is_nonblocking_mode	(SockInfo *sock);

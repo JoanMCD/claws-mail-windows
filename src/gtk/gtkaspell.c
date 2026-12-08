@@ -59,6 +59,31 @@
 #include "gtk/gtkutils.h"
 #include "gtk/combobox.h"
 
+#ifdef G_OS_WIN32
+/* enchant >= 2.x finds its modules and dictionaries relative to a "bin"
+ * directory; in the portable Claws folder (DLLs next to claws-mail.exe)
+ * that fails ("dictionary could not be initialised").  Tell enchant that
+ * our own folder is its prefix: lib/enchant-2, share/enchant-2,
+ * share/hunspell. */
+static void gtkaspell_enchant_prefix(void)
+{
+	static gboolean done = FALSE;
+
+	if (done)
+		return;
+	done = TRUE;
+	{
+		gchar *dir = g_win32_get_package_installation_directory_of_module(NULL);
+		if (dir) {
+			enchant_set_prefix_dir(dir);
+			g_free(dir);
+		}
+	}
+}
+#else
+#define gtkaspell_enchant_prefix() do {} while (0)
+#endif
+
 #define ASPELL_FASTMODE       1
 #define ASPELL_NORMALMODE     2
 #define ASPELL_BADSPELLERMODE 3
@@ -693,6 +718,7 @@ static GtkAspeller *gtkaspeller_real_new(Dictionary *dict)
 	
 	gtkaspeller->dictionary = dict;
 
+	gtkaspell_enchant_prefix();
 	broker = enchant_broker_init();
 
 	if (!broker) {
@@ -1598,6 +1624,7 @@ static GSList *gtkaspell_get_dictionary_list(gint refresh)
 				gtkaspellcheckers->dictionary_list);
 	list = NULL;
 
+	gtkaspell_enchant_prefix();
 	broker = enchant_broker_init();
 
 	enchant_broker_list_dicts(broker, list_dict_cb, &list);

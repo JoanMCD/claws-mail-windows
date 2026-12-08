@@ -420,9 +420,17 @@ static gint mh_add_msgs(Folder *folder, FolderItem *dest, GSList *file_list,
 	GSList *cur;
 	MsgFileInfo *fileinfo;
 	FolderItemPrefs *prefs;
+	gboolean need_scan;
+	time_t last_mtime;
 
 	cm_return_val_if_fail(dest != NULL, -1);
 	cm_return_val_if_fail(file_list != NULL, -1);
+
+	/* like mh_copy_msgs(): if the folder was up to date before, remember
+	 * the new mtime afterwards so that delivering mail does not force a
+	 * full rescan of the folder (the caller updates the cache itself) */
+	need_scan = mh_scan_required(folder, dest);
+	last_mtime = dest->mtime;
 
 	if (dest->last_num < 0) {
 		mh_get_last_num(folder, dest);
@@ -461,6 +469,9 @@ static gint mh_add_msgs(Folder *folder, FolderItem *dest, GSList *file_list,
 	}
 	if (prefs_common.mh_compat_mode)
 		mh_write_sequences(dest, TRUE);
+
+	if (dest->mtime == last_mtime && !need_scan)
+		mh_set_mtime(folder, dest);
 
 	return dest->last_num;
 }
@@ -764,20 +775,24 @@ static gboolean mh_is_msg_changed(Folder *folder, FolderItem *item,
 	g_free(path);
 	fi = g_file_query_info(f, "standard::size,time::modified",
 			G_FILE_QUERY_INFO_NONE, NULL, &error);
+	g_object_unref(f);
 	if (error != NULL) {
-		g_warning(error->message);
+		g_warning("%s", error->message);
 		g_error_free(error);
-		g_object_unref(f);
 		return TRUE;
 	}
 
-	g_file_info_get_modification_time(fi, &tv);
-	if (msginfo->size != g_file_info_get_size(fi) || (
-			(msginfo->mtime - tv.tv_sec != 0) &&
-			abs(msginfo->mtime - tv.tv_sec) != 3600)) {
-		g_error_free(error);
-		g_object_unref(f);
-		return TRUE;
+	{
+		gboolean changed;
+		gint64 diff;
+
+		g_file_info_get_modification_time(fi, &tv);
+		diff = (gint64)msginfo->mtime - (gint64)tv.tv_sec;
+		changed = (msginfo->size != g_file_info_get_size(fi)) ||
+			  (diff != 0 && diff != 3600 && diff != -3600);
+		g_object_unref(fi);
+		if (changed)
+			return TRUE;
 	}
 #else
 	r = g_stat(path, &s);

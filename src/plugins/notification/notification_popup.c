@@ -190,11 +190,8 @@ void notification_popup_msg(MsgInfo *msginfo)
 
   G_UNLOCK(popup);
 
-#ifndef HAVE_LIBNOTIFY
-  /* GUI update */
-  while(gtk_events_pending())
-    gtk_main_iteration();
-#endif /* !HAVE_LIBNOTIFY */
+  /* no nested main loop here: this runs from folder update hooks while
+   * mail is being filtered; the popup is drawn on the next iteration */
 
 }
 

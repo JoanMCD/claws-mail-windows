@@ -321,8 +321,10 @@ static void startup_notification_complete(gboolean with_window)
 
 static void claws_gtk_idle(void) 
 {
-	while(gtk_events_pending()) {
-		gtk_main_iteration();
+	if (!gtkut_w32_in_modal_loop()) {
+		while(gtk_events_pending()) {
+			gtk_main_iteration();
+		}
 	}
 	g_usleep(50000);
 }
@@ -1044,6 +1046,9 @@ int main(int argc, char *argv[])
 	reset_statistics();
 	
 	gtk_init(&argc, &argv);
+#ifdef G_OS_WIN32
+	gtkut_w32_modal_hook_init();
+#endif
 
 #ifdef HAVE_NETWORKMANAGER_SUPPORT
 	went_offline_nm = FALSE;
@@ -2214,6 +2219,15 @@ void app_will_exit(GtkWidget *widget, gpointer data)
 	}
 	sc_exiting = TRUE;
 	debug_print("exiting\n");
+
+	/* retrieval runs in the background now: stop it cleanly so that
+	 * received mail gets filtered and UIDL lists are written */
+	if (inc_is_running()) {
+		debug_print("cancelling running retrieval before exit\n");
+		inc_cancel_all();
+		while (inc_is_running())
+			gtk_main_iteration();
+	}
 	if (compose_get_compose_list()) {
 		if (!draft_all_messages()) {
 			main_window_popup(mainwin);
@@ -2368,20 +2382,30 @@ static gint prohibit_duplicate_launch(int *argc, char ***argv)
 	}
 #else
         HANDLE hmutex;
+        /* CLAWS_LOCK_PORT lets a second, independent instance run (e.g. a
+         * test profile) without talking to the user's running instance */
+        const gchar *port_env = g_getenv("CLAWS_LOCK_PORT");
+        gint lock_port = port_env ? atoi(port_env) : 0;
+        gchar *mutex_name;
 
-        hmutex = CreateMutexA(NULL, FALSE, "ClawsMail");
+        if (lock_port <= 1024 || lock_port > 65535)
+                lock_port = 50216;
+        mutex_name = lock_port == 50216 ? g_strdup("ClawsMail")
+                                        : g_strdup_printf("ClawsMail-%d", lock_port);
+        hmutex = CreateMutexA(NULL, FALSE, mutex_name);
+        g_free(mutex_name);
         if (!hmutex) {
                 debug_print("cannot create Mutex\n");
                 return -1;
         }
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                sock = fd_open_inet(50216);
+                sock = fd_open_inet(lock_port);
                 if (sock < 0)
                         return 0;
                 return sock;
         }
 
-        sock = fd_connect_inet(50216);
+        sock = fd_connect_inet(lock_port);
         if (sock < 0)
                 return -1;
 #endif

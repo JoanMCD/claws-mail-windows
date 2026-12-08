@@ -763,10 +763,69 @@ MessageView *messageview_create_with_new_window(MainWindow *mainwin)
 {
 	return messageview_create_with_new_window_visible(mainwin, TRUE);
 }
+static gboolean messageview_text_pressed(GtkWidget *widget, GdkEventButton *event,
+					 gpointer data)
+{
+	/* selecting in the message text: Ctrl+C copies that, not an old
+	 * header field selection */
+	headerview_unselect((HeaderView *)data);
+	return FALSE;
+}
+
+static void messageview_align_date(MessageView *messageview)
+{
+	GtkWidget *date, *row, *text;
+	gint x, y, margin;
+
+	if (!messageview->headerview || !messageview->mimeview ||
+	    !messageview->mimeview->textview)
+		return;
+	date = messageview->headerview->date_body_label;
+	text = messageview->mimeview->textview->text;
+	if (!date || !text || !gtk_widget_get_mapped(text))
+		return;
+	row = gtk_widget_get_parent(date);
+	if (!row || !gtk_widget_get_mapped(row))
+		return;
+	/* right edge of the text window, in the coordinates of the header row */
+	if (!gtk_widget_translate_coordinates(text, row,
+			gtk_widget_get_allocated_width(text), 0, &x, &y))
+		return;
+	margin = gtk_widget_get_allocated_width(row) - x;
+	margin = CLAMP(margin, 0, 200);
+	if (gtk_widget_get_margin_end(date) != margin)
+		gtk_widget_set_margin_end(date, margin);
+	/* the row above (To:, Delivered to:) uses the same width */
+	if (messageview->headerview->deliv_body_label &&
+	    gtk_widget_get_margin_end(messageview->headerview->deliv_body_label) != margin)
+		gtk_widget_set_margin_end(messageview->headerview->deliv_body_label, margin);
+}
+
+static void messageview_align_date_cb(GtkWidget *widget, GdkRectangle *alloc,
+				      gpointer data)
+{
+	messageview_align_date((MessageView *)data);
+}
+
 void messageview_init(MessageView *messageview)
 {
 	headerview_init(messageview->headerview);
 	mimeview_init(messageview->mimeview);
+	if (messageview->mimeview->textview && messageview->mimeview->textview->text)
+		g_signal_connect(messageview->mimeview->textview->text,
+				 "button-press-event",
+				 G_CALLBACK(messageview_text_pressed),
+				 messageview->headerview);
+	if (messageview->mimeview->textview && messageview->mimeview->textview->text &&
+	    messageview->headerview && messageview->headerview->date_body_label) {
+		g_signal_connect_after(messageview->mimeview->textview->text,
+				 "size-allocate",
+				 G_CALLBACK(messageview_align_date_cb), messageview);
+		g_signal_connect_after(gtk_widget_get_parent(
+				 messageview->headerview->date_body_label),
+				 "size-allocate",
+				 G_CALLBACK(messageview_align_date_cb), messageview);
+	}
 	/*messageview_set_font(messageview);*/
 
 	noticeview_hide(messageview->noticeview);
@@ -1755,6 +1814,10 @@ void messageview_copy_clipboard(MessageView *messageview)
 		if (viewer && viewer->copy_selection && viewer->copy_selection(viewer))
 			return;
 	}
+
+	/* a field selected in the header pane (From, Subject, Date...) */
+	if (headerview_copy_selection(messageview->headerview))
+		return;
 
 	text = messageview_get_selection(messageview);
 	if (text) {

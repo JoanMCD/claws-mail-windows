@@ -112,6 +112,713 @@ G_LOCK_DEFINE_STATIC(trayicon_popup);
 #endif
 
 static GtkStatusIcon *trayicon;
+
+#ifdef G_OS_WIN32
+/* ------------------------------------------------------------------------
+ * Native Windows tray icon
+ *
+ * GtkStatusIcon registers its icon without a GUID and with a per-process
+ * counter id, so Windows 11 treats it as a new icon on every start and
+ * keeps it in the hidden overflow area.  Here the icon is registered with
+ * a fixed GUID (Windows remembers "always show" for it), re-added when
+ * Explorer restarts, scaled to the system tray size, and new mail is shown
+ * as a red letter.
+ * ------------------------------------------------------------------------ */
+#include <windows.h>
+#include <shellapi.h>
+#include <gdk/gdkwin32.h>
+#include "compose.h"
+#include "logwindow.h"
+#include "hooks.h"
+
+#define W32TRAY_MSG	(WM_APP + 0x51)
+
+/* {6F2C3A1E-9B4D-4C7A-8E21-5D3F7A901B44} */
+static const GUID w32tray_guid =
+	{ 0x6f2c3a1e, 0x9b4d, 0x4c7a, { 0x8e, 0x21, 0x5d, 0x3f, 0x7a, 0x90, 0x1b, 0x44 } };
+
+typedef struct _W32Tray {
+	HWND hwnd;
+	HICON hicon;
+	gboolean use_guid;
+	gboolean added;
+	gunichar2 tip[128];
+} W32Tray;
+
+static W32Tray *w32tray = NULL;
+static UINT w32tray_taskbar_created = 0;
+static HICON w32tray_hicons[4];
+static gulong w32tray_err_hook_id;
+static void w32tray_state_free(void);
+static gboolean w32tray_err_hook(gpointer source, gpointer data);
+static void w32tray_show_menu(HWND hwnd);
+static gboolean w32tray_window_was_active(void);
+static void w32tray_hook_active(void);
+static void app_exit_cb(MainWindow *mainwin, guint action, GtkWidget *widget);
+
+static void w32tray_error_ack(void);
+
+static gboolean w32tray_activate_idle(gpointer data)
+{
+	MainWindow *mainwin = mainwindow_get_mainwindow();
+	GdkWindow *gw;
+
+	w32tray_error_ack();
+	if (!mainwin)
+		return G_SOURCE_REMOVE;
+	gw = gtk_widget_get_window(mainwin->window);
+
+	/* like the taskbar button: in front -> minimize, else bring back */
+	if (gtk_widget_get_visible(mainwin->window) && gw &&
+	    !(gdk_window_get_state(gw) & GDK_WINDOW_STATE_ICONIFIED) &&
+	    w32tray_window_was_active()) {
+		gtk_window_iconify(GTK_WINDOW(mainwin->window));
+		return G_SOURCE_REMOVE;
+	}
+	if (gw && (gdk_window_get_state(gw) & GDK_WINDOW_STATE_ICONIFIED))
+		gtk_window_deiconify(GTK_WINDOW(mainwin->window));
+	main_window_popup(mainwin);
+	return G_SOURCE_REMOVE;
+}
+
+/* menu at the mouse position (popup_at_pointer needs a GDK event, which
+ * a tray click does not have) */
+static void w32tray_menu_pos(GtkMenu *menu, gint *x, gint *y,
+			     gboolean *push_in, gpointer data)
+{
+	POINT pt;
+	gint scale = gtk_widget_get_scale_factor(GTK_WIDGET(menu));
+
+	GetCursorPos(&pt);
+	if (scale < 1)
+		scale = 1;
+	*x = pt.x / scale;
+	*y = pt.y / scale;
+	*push_in = TRUE;
+}
+
+static gboolean w32tray_popup_idle(gpointer data)
+{
+	notification_trayicon_on_popup_menu(NULL, 3, GDK_CURRENT_TIME, NULL);
+	return G_SOURCE_REMOVE;
+}
+
+static void w32tray_fill(NOTIFYICONDATAW *nid, UINT flags)
+{
+	memset(nid, 0, sizeof(*nid));
+	nid->cbSize = sizeof(*nid);
+	nid->hWnd = w32tray->hwnd;
+	nid->uFlags = flags;
+	if (w32tray->use_guid) {
+		nid->uFlags |= NIF_GUID;
+		nid->guidItem = w32tray_guid;
+	} else {
+		nid->uID = 1;
+	}
+}
+
+static void w32tray_add(void)
+{
+	NOTIFYICONDATAW nid;
+
+	w32tray_fill(&nid, NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
+	nid.uCallbackMessage = W32TRAY_MSG;
+	nid.hIcon = w32tray->hicon;
+	memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip) < sizeof(w32tray->tip) ?
+	       sizeof(nid.szTip) : sizeof(w32tray->tip));
+
+	w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
+	if (!w32tray->added && w32tray->use_guid) {
+		/* stale registration (e.g. after a crash): remove and retry */
+		NOTIFYICONDATAW del;
+		w32tray_fill(&del, 0);
+		Shell_NotifyIconW(NIM_DELETE, &del);
+		w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
+	}
+	if (!w32tray->added && w32tray->use_guid) {
+		/* the GUID is bound to the exe path; if it was registered from
+		 * another location, fall back to a plain id */
+		debug_print("Notification plugin: tray GUID rejected, using id\n");
+		w32tray->use_guid = FALSE;
+		w32tray_fill(&nid, NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
+		nid.uCallbackMessage = W32TRAY_MSG;
+		nid.hIcon = w32tray->hicon;
+		memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip));
+		w32tray->added = Shell_NotifyIconW(NIM_ADD, &nid);
+	}
+	debug_print("Notification plugin: tray icon add: %s (guid %d, err %lu)\n",
+		    w32tray->added ? "ok" : "FAILED", w32tray->use_guid, GetLastError());
+	if (w32tray->added) {
+		nid.uVersion = NOTIFYICON_VERSION_4;
+		Shell_NotifyIconW(NIM_SETVERSION, &nid);
+	}
+}
+
+static LRESULT CALLBACK w32tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	if (msg == W32TRAY_MSG) {
+		switch (LOWORD(lp)) {
+		case NIN_SELECT:
+		case NIN_KEYSELECT:
+			g_idle_add(w32tray_activate_idle, NULL);
+			return 0;
+		case WM_CONTEXTMENU:
+			w32tray_show_menu(hwnd);
+			return 0;
+		}
+		return 0;
+	}
+	if (w32tray_taskbar_created && msg == w32tray_taskbar_created) {
+		/* Explorer restarted: register again */
+		if (w32tray)
+			w32tray_add();
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* 32-bit ARGB icon from a pixbuf (GTK3 no longer exports a helper) */
+static HICON w32tray_pixbuf_to_hicon(GdkPixbuf *pixbuf)
+{
+	GdkPixbuf *rgba = gdk_pixbuf_get_has_alpha(pixbuf) ? g_object_ref(pixbuf)
+				: gdk_pixbuf_add_alpha(pixbuf, FALSE, 0, 0, 0);
+	gint w = gdk_pixbuf_get_width(rgba), h = gdk_pixbuf_get_height(rgba);
+	gint rs = gdk_pixbuf_get_rowstride(rgba);
+	const guchar *src = gdk_pixbuf_get_pixels(rgba);
+	BITMAPV5HEADER bi;
+	ICONINFO ii;
+	HDC hdc;
+	HBITMAP color, mask;
+	guchar *bits = NULL;
+	HICON icon = NULL;
+	gint x, y;
+
+	memset(&bi, 0, sizeof(bi));
+	bi.bV5Size = sizeof(bi);
+	bi.bV5Width = w;
+	bi.bV5Height = -h;		/* top-down */
+	bi.bV5Planes = 1;
+	bi.bV5BitCount = 32;
+	bi.bV5Compression = BI_BITFIELDS;
+	bi.bV5RedMask = 0x00ff0000;
+	bi.bV5GreenMask = 0x0000ff00;
+	bi.bV5BlueMask = 0x000000ff;
+	bi.bV5AlphaMask = 0xff000000;
+
+	hdc = GetDC(NULL);
+	color = CreateDIBSection(hdc, (BITMAPINFO *)&bi, DIB_RGB_COLORS,
+				 (void **)&bits, NULL, 0);
+	ReleaseDC(NULL, hdc);
+	if (!color || !bits) {
+		g_object_unref(rgba);
+		return NULL;
+	}
+	for (y = 0; y < h; y++) {
+		const guchar *p = src + y * rs;
+		guchar *q = bits + y * w * 4;
+		for (x = 0; x < w; x++, p += 4, q += 4) {
+			q[0] = p[2]; q[1] = p[1]; q[2] = p[0]; q[3] = p[3];
+		}
+	}
+	mask = CreateBitmap(w, h, 1, 1, NULL);
+	memset(&ii, 0, sizeof(ii));
+	ii.fIcon = TRUE;
+	ii.hbmColor = color;
+	ii.hbmMask = mask;
+	icon = CreateIconIndirect(&ii);
+	DeleteObject(color);
+	DeleteObject(mask);
+	g_object_unref(rgba);
+	return icon;
+}
+
+/* scale to the tray size and convert */
+static HICON w32tray_hicon_from_pixbuf(GdkPixbuf *pixbuf)
+{
+	gint size = GetSystemMetrics(SM_CXSMICON);
+	GdkPixbuf *scaled;
+	HICON icon;
+
+	if (size <= 0)
+		size = 16;
+	if (gdk_pixbuf_get_width(pixbuf) != size)
+		scaled = gdk_pixbuf_scale_simple(pixbuf, size, size, GDK_INTERP_BILINEAR);
+	else
+		scaled = g_object_ref(pixbuf);
+	icon = w32tray_pixbuf_to_hicon(scaled);
+	g_object_unref(scaled);
+	return icon;
+}
+
+/* retrieval problems: same icons, only the envelope light red */
+static const char *tray_nomail_err_xpm[] = {
+"16 16 7 1",
+" 	c None",
+".	c #8A2A2A",
+"+	c #E07070",
+"@	c #F0A0A0",
+"#	c #F8C8C8",
+"$	c #FFE0E0",
+"%	c #B04848",
+"                ",
+"                ",
+"                ",
+"    ........    ",
+"   .+@######.   ",
+"  .++@@@@@@@+.  ",
+" .++@@@@@@@@@+. ",
+"....@@@@@@@@....",
+".$@+.@@@@@@.++%.",
+".$@+.@@@@@@.++%.",
+".$@+.@@@@@@.++%.",
+".$@++......+++%.",
+".$@+++++++++++%.",
+".$@+++++++++++%.",
+" .@+++++++++++. ",
+"  ............  "};
+
+static const char *tray_unreadmail_err_xpm[] = {
+"16 16 10 1",
+" 	c None",
+".	c #000000",
+"+	c #FFFFFF",
+"@	c #808080",
+"#	c #FF0000",
+"$	c #8A2A2A",
+"%	c #F0A0A0",
+"&	c #E07070",
+"*	c #B04848",
+"=	c #FFE0E0",
+"                ",
+"                ",
+" .............. ",
+" .++++++++++++. ",
+" .+@@@@++++##+. ",
+" .+++++++++##+. ",
+" .++++++++++++. ",
+"$$$$++@@@@++$$$$",
+"$=%&$++++++$&&*$",
+"$=%&$+++@@+$&&*$",
+"$=%&$++++++$&&*$",
+"$=%&&$$$$$$&&&*$",
+"$=%&&&&&&&&&&&*$",
+"$=%&&&&&&&&&&&*$",
+" $%&&&&&&&&&&&$ ",
+"  $$$$$$$$$$$$  "};
+
+static gboolean w32tray_create(GdkPixbuf *pixbuf)
+{
+	static gboolean class_registered = FALSE;
+	HINSTANCE hinst = GetModuleHandleW(NULL);
+
+	if (!class_registered) {
+		WNDCLASSW wc;
+		memset(&wc, 0, sizeof(wc));
+		wc.lpfnWndProc = w32tray_wndproc;
+		wc.hInstance = hinst;
+		wc.lpszClassName = L"ClawsMailTrayWindow";
+		if (!RegisterClassW(&wc)) {
+			debug_print("Notification plugin: RegisterClassW failed (%lu)\n", GetLastError());
+			return FALSE;
+		}
+		class_registered = TRUE;
+		w32tray_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+	}
+
+	w32tray = g_new0(W32Tray, 1);
+	/* a hidden top-level window (not message-only) also receives the
+	 * broadcast TaskbarCreated message */
+	w32tray->hwnd = CreateWindowExW(0, L"ClawsMailTrayWindow", L"Claws Mail tray",
+					0, 0, 0, 0, 0, NULL, NULL, hinst, NULL);
+	if (!w32tray->hwnd) {
+		debug_print("Notification plugin: tray window failed (%lu)\n", GetLastError());
+		g_free(w32tray);
+		w32tray = NULL;
+		return FALSE;
+	}
+	w32tray->use_guid = TRUE;
+	w32tray->hicon = w32tray_hicon_from_pixbuf(pixbuf);
+	if (!w32tray_err_hook_id)
+		w32tray_err_hook_id = hooks_register_hook(INC_ERRORS_HOOKLIST,
+							  w32tray_err_hook, NULL);
+	wcscpy((wchar_t *)w32tray->tip, L"Claws Mail");
+	w32tray_add();
+	return TRUE;
+}
+
+static void w32tray_destroy(void)
+{
+	NOTIFYICONDATAW nid;
+
+	if (!w32tray)
+		return;
+	if (w32tray->added) {
+		w32tray_fill(&nid, 0);
+		Shell_NotifyIconW(NIM_DELETE, &nid);
+	}
+	if (w32tray->hicon && w32tray->hicon != w32tray_hicons[0] &&
+	    w32tray->hicon != w32tray_hicons[1] &&
+	    w32tray->hicon != w32tray_hicons[2] &&
+	    w32tray->hicon != w32tray_hicons[3])
+		DestroyIcon(w32tray->hicon);
+	DestroyWindow(w32tray->hwnd);
+	w32tray_state_free();
+	g_free(w32tray);
+	w32tray = NULL;
+}
+
+static void w32tray_set_tooltip(const gchar *text)
+{
+	NOTIFYICONDATAW nid;
+	gunichar2 *w;
+	glong len = 0;
+
+	if (!w32tray)
+		return;
+	w = g_utf8_to_utf16(text, -1, NULL, &len, NULL);
+	memset(w32tray->tip, 0, sizeof(w32tray->tip));
+	if (w) {
+		memcpy(w32tray->tip, w, MIN(len, 127) * sizeof(gunichar2));
+		g_free(w);
+	}
+	if (!w32tray->added)
+		return;
+	w32tray_fill(&nid, NIF_TIP | NIF_SHOWTIP);
+	memcpy(nid.szTip, w32tray->tip, sizeof(nid.szTip));
+	Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+/* --- icon state: closed envelope (nothing unread) / open envelope with
+ * letter (unread or new); after retrieval problems the envelope is light
+ * red until an error-free run.  New mail: blink 3 s.  Problems: blink
+ * until seen (problem window closed, click on the icon, menu). --- */
+#define W32TRAY_ICON(unread, err) (((unread) ? 1 : 0) | ((err) ? 2 : 0))
+static HICON w32tray_hicons[4] = { NULL, NULL, NULL, NULL };
+static GdkPixbuf *w32tray_winicons[4] = { NULL, NULL, NULL, NULL };
+static gboolean w32tray_unread = FALSE;
+static gboolean w32tray_error = FALSE;		/* envelope red */
+static gboolean w32tray_error_alarm = FALSE;	/* blinking, not yet seen */
+static gint w32tray_last_new = -1;
+static guint w32tray_blink_tag = 0;
+static gint w32tray_blink_phase = 0;
+static gint64 w32tray_blink_until = 0;
+static gulong w32tray_err_hook_id = 0;
+static gchar *w32tray_tip_base = NULL;
+static gint w32tray_shown = -1;
+
+static void w32tray_set_tooltip(const gchar *text);
+
+static void w32tray_load_icons(void)
+{
+	GdkPixbuf *pb[4];
+	gint i;
+
+	if (w32tray_hicons[0])
+		return;
+	pb[0] = g_object_ref(notification_pixbuf_get(NOTIFICATION_TRAYICON_NOMAIL));
+	pb[1] = g_object_ref(notification_pixbuf_get(NOTIFICATION_TRAYICON_UNREADMAIL));
+	pb[2] = gdk_pixbuf_new_from_xpm_data(tray_nomail_err_xpm);
+	pb[3] = gdk_pixbuf_new_from_xpm_data(tray_unreadmail_err_xpm);
+	for (i = 0; i < 4; i++) {
+		if (!pb[i])
+			pb[i] = g_object_ref(pb[i & 1]);
+		w32tray_hicons[i] = w32tray_hicon_from_pixbuf(pb[i]);
+		w32tray_winicons[i] = gdk_pixbuf_scale_simple(pb[i], 32, 32,
+							      GDK_INTERP_BILINEAR);
+		g_object_unref(pb[i]);
+	}
+}
+
+static void w32tray_show(gint which)
+{
+	NOTIFYICONDATAW nid;
+	MainWindow *mainwin;
+
+	if (!w32tray || which == w32tray_shown)
+		return;
+	w32tray_load_icons();
+	w32tray_shown = which;
+
+	w32tray_fill(&nid, NIF_ICON);
+	nid.hIcon = w32tray_hicons[which];
+	if (!w32tray->added || !Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+		w32tray->hicon = w32tray_hicons[which];
+		w32tray_add();
+	}
+	/* same icon in the taskbar */
+	mainwin = mainwindow_get_mainwindow();
+	if (mainwin && mainwin->window)
+		gtk_window_set_icon(GTK_WINDOW(mainwin->window),
+				    w32tray_winicons[which]);
+}
+
+static void w32tray_show_steady(void)
+{
+	w32tray_show(W32TRAY_ICON(w32tray_unread, w32tray_error));
+}
+
+static gboolean w32tray_blink_cb(gpointer data)
+{
+	gboolean newmail = g_get_monotonic_time() <= w32tray_blink_until;
+
+	if (!newmail && !w32tray_error_alarm) {
+		w32tray_blink_tag = 0;
+		w32tray_show_steady();
+		return G_SOURCE_REMOVE;
+	}
+	w32tray_blink_phase ^= 1;
+	if (newmail)	/* letter in and out */
+		w32tray_show(W32TRAY_ICON(w32tray_blink_phase, w32tray_error));
+	else		/* envelope red and normal */
+		w32tray_show(W32TRAY_ICON(w32tray_unread, w32tray_blink_phase));
+	return G_SOURCE_CONTINUE;
+}
+
+static void w32tray_start_blink(gint64 duration_us)
+{
+	gint64 until = g_get_monotonic_time() + duration_us;
+
+	if (duration_us > 0 && until > w32tray_blink_until)
+		w32tray_blink_until = until;
+	if (!w32tray_blink_tag)
+		w32tray_blink_tag = g_timeout_add(500, w32tray_blink_cb, NULL);
+}
+
+static void w32tray_update_tooltip(void)
+{
+	gchar *tip;
+
+	if (w32tray_error)
+		tip = g_strdup_printf("%s\n%s", w32tray_tip_base ? w32tray_tip_base : "Claws Mail",
+				      _("Problems while retrieving mail - see log"));
+	else
+		tip = g_strdup(w32tray_tip_base ? w32tray_tip_base : "Claws Mail");
+	w32tray_set_tooltip(tip);
+	g_free(tip);
+}
+
+static void w32tray_update_state(gint new_msgs, gint unread_msgs)
+{
+	w32tray_hook_active();
+	w32tray_unread = (new_msgs > 0 || unread_msgs > 0);
+	if (w32tray_last_new >= 0 && new_msgs > w32tray_last_new)
+		w32tray_start_blink(3 * G_USEC_PER_SEC);	/* new mail */
+	w32tray_last_new = new_msgs;
+	if (!w32tray_blink_tag)
+		w32tray_show_steady();
+}
+
+static gchar *w32tray_err_text = NULL;
+
+/* the problems were seen (report / log shown, icon clicked): back to the
+ * normal icon; the problem lines stay in the tray menu */
+static void w32tray_error_ack(void)
+{
+	if (!w32tray_error_alarm && !w32tray_error)
+		return;
+	w32tray_error_alarm = FALSE;
+	w32tray_error = FALSE;
+	w32tray_update_tooltip();
+	if (!w32tray_blink_tag)
+		w32tray_show_steady();
+}
+
+static gboolean w32tray_err_hook(gpointer source, gpointer data)
+{
+	IncErrorsHookData *hd = (IncErrorsHookData *)source;
+	gboolean had_errors = hd ? hd->had_errors : FALSE;
+
+	if (hd && hd->acknowledged) {
+		w32tray_error_ack();
+		return FALSE;
+	}
+	g_free(w32tray_err_text);
+	w32tray_err_text = (hd && hd->text) ? g_strdup(hd->text) : NULL;
+	w32tray_error = had_errors;
+	w32tray_error_alarm = had_errors;
+	if (had_errors)
+		w32tray_start_blink(0);	/* until seen / fixed */
+	else if (!w32tray_blink_tag)
+		w32tray_show_steady();
+	w32tray_update_tooltip();
+	return FALSE;
+}
+
+
+/* --- main window activity (to decide minimize vs. restore on click; the
+ * click itself already moved the focus to the taskbar) --- */
+static gint64 w32tray_inactive_since = 0;
+static gboolean w32tray_active_hooked = FALSE;
+
+static void w32tray_active_changed(GObject *obj, GParamSpec *pspec, gpointer data)
+{
+	if (gtk_window_is_active(GTK_WINDOW(obj)))
+		w32tray_inactive_since = 0;
+	else
+		w32tray_inactive_since = g_get_monotonic_time();
+}
+
+static void w32tray_log_shown(GtkWidget *widget, gpointer data)
+{
+	w32tray_error_ack();
+}
+
+static void w32tray_hook_active(void)
+{
+	MainWindow *mainwin = mainwindow_get_mainwindow();
+
+	if (w32tray_active_hooked || !mainwin || !mainwin->window)
+		return;
+	g_signal_connect(mainwin->window, "notify::is-active",
+			 G_CALLBACK(w32tray_active_changed), NULL);
+	/* log opened from anywhere (main menu too) = problems seen */
+	if (mainwin->logwin && mainwin->logwin->window)
+		g_signal_connect(mainwin->logwin->window, "show",
+				 G_CALLBACK(w32tray_log_shown), NULL);
+	w32tray_active_hooked = TRUE;
+}
+
+static gboolean w32tray_window_was_active(void)
+{
+	MainWindow *mainwin = mainwindow_get_mainwindow();
+
+	if (!mainwin)
+		return FALSE;
+	if (gtk_window_is_active(GTK_WINDOW(mainwin->window)))
+		return TRUE;
+	return w32tray_inactive_since != 0 &&
+	       g_get_monotonic_time() - w32tray_inactive_since < 700 * 1000;
+}
+
+/* --- native context menu (a GTK menu needs a pointer grab, which from a
+ * tray click without GDK event got stuck and blocked all input) --- */
+enum {
+	W32M_GETMAIL = 1, W32M_COMPOSE, W32M_OFFLINE, W32M_LOG,
+	W32M_SHOW, W32M_EXIT, W32M_ERRLINE, W32M_ERRWIN
+};
+
+static void w32tray_menu_add(HMENU m, UINT flags, UINT id, const gchar *utf8)
+{
+	gunichar2 *w = g_utf8_to_utf16(utf8, -1, NULL, NULL, NULL);
+	AppendMenuW(m, flags, id, (LPCWSTR)w);
+	g_free(w);
+}
+
+static gboolean w32tray_menu_cmd_idle(gpointer data)
+{
+	MainWindow *mainwin = mainwindow_get_mainwindow();
+	gint cmd = GPOINTER_TO_INT(data);
+
+	if (!mainwin)
+		return G_SOURCE_REMOVE;
+	switch (cmd) {
+	case W32M_GETMAIL:
+		inc_all_account_mail_cb(mainwin, 0, NULL);
+		break;
+	case W32M_COMPOSE:
+		compose_mail_cb(mainwin, 0, NULL);
+		break;
+	case W32M_OFFLINE:
+		main_window_toggle_work_offline(mainwin,
+			!prefs_common_get_prefs()->work_offline, TRUE);
+		break;
+	case W32M_LOG:
+		w32tray_error_ack();
+		if (mainwin->logwin)
+			log_window_show(mainwin->logwin);
+		break;
+	case W32M_ERRLINE:
+	case W32M_ERRWIN:
+		w32tray_error_ack();
+		inc_show_last_errors();
+		break;
+	case W32M_SHOW:
+		w32tray_error_ack();
+		main_window_popup(mainwin);
+		break;
+	case W32M_EXIT:
+		/* allowed while mail is being retrieved: exit cancels it */
+		app_exit_cb(mainwin, 0, NULL);
+		break;
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void w32tray_show_menu(HWND hwnd)
+{
+	HMENU m = CreatePopupMenu();
+	POINT pt;
+	UINT cmd;
+
+	if (!m)
+		return;
+	if (w32tray_err_text && *w32tray_err_text) {
+		gchar **lines = g_strsplit(w32tray_err_text, "\n", -1);
+		gint i, n = 0;
+
+		w32tray_menu_add(m, MF_STRING | MF_GRAYED, 0,
+				 _("Last retrieval problems:"));
+		for (i = 0; lines[i] && n < 12; i++) {
+			gchar *line;
+			if (!*lines[i])
+				continue;
+			line = g_utf8_strlen(lines[i], -1) > 90 ?
+				g_strdup_printf("%.*s...", (int)(g_utf8_offset_to_pointer(lines[i], 87) - lines[i]), lines[i]) :
+				g_strdup(lines[i]);
+			w32tray_menu_add(m, MF_STRING, W32M_ERRLINE, line);
+			g_free(line);
+			n++;
+		}
+		g_strfreev(lines);
+		w32tray_menu_add(m, MF_STRING, W32M_ERRWIN,
+				 _("Show problem report..."));
+		AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+	}
+	w32tray_menu_add(m, MF_STRING, W32M_GETMAIL, _("Get mail"));
+	w32tray_menu_add(m, MF_STRING, W32M_COMPOSE, _("New message"));
+	w32tray_menu_add(m, MF_STRING | (prefs_common_get_prefs()->work_offline ? MF_CHECKED : 0),
+			 W32M_OFFLINE, _("Work offline"));
+	w32tray_menu_add(m, MF_STRING, W32M_LOG, _("Show log"));
+	AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+	w32tray_menu_add(m, MF_STRING, W32M_SHOW, _("Show Claws Mail"));
+	w32tray_menu_add(m, MF_STRING, W32M_EXIT, _("Exit"));
+	SetMenuDefaultItem(m, W32M_SHOW, FALSE);
+
+	GetCursorPos(&pt);
+	SetForegroundWindow(hwnd);	/* required, or the menu won't close */
+	cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+			     pt.x, pt.y, 0, hwnd, NULL);
+	PostMessageW(hwnd, WM_NULL, 0, 0);
+	DestroyMenu(m);
+	if (cmd)
+		g_idle_add(w32tray_menu_cmd_idle, GINT_TO_POINTER(cmd));
+}
+
+static void w32tray_state_free(void)
+{
+	gint i;
+
+	if (w32tray_blink_tag) {
+		g_source_remove(w32tray_blink_tag);
+		w32tray_blink_tag = 0;
+	}
+	if (w32tray_err_hook_id) {
+		hooks_unregister_hook(INC_ERRORS_HOOKLIST, w32tray_err_hook_id);
+		w32tray_err_hook_id = 0;
+	}
+	for (i = 0; i < 4; i++) {
+		if (w32tray_hicons[i])
+			DestroyIcon(w32tray_hicons[i]);
+		w32tray_hicons[i] = NULL;
+		if (w32tray_winicons[i])
+			g_object_unref(w32tray_winicons[i]);
+		w32tray_winicons[i] = NULL;
+	}
+	w32tray_shown = -1;
+	w32tray_last_new = -1;
+}
+#endif /* G_OS_WIN32 */
+
+
 static gboolean updating_menu = FALSE;
 static GtkWidget *traymenu_popup;
 static GtkWidget *focused_widget = NULL;
@@ -229,11 +936,15 @@ void notification_trayicon_msg(MsgInfo *msginfo)
 
 void notification_trayicon_destroy(void)
 {
+#ifdef G_OS_WIN32
+  w32tray_destroy();
+#else
   if(trayicon) {
     gtk_status_icon_set_visible(trayicon, FALSE);
     g_object_unref(trayicon);
     trayicon = NULL;
   }
+#endif
 }
 
 void notification_update_trayicon()
@@ -245,8 +956,10 @@ void notification_update_trayicon()
   NotificationMsgCount count;
   GSList *list;
 
-  if(!notify_config.trayicon_enabled)
+  if(!notify_config.trayicon_enabled) {
+    debug_print("Notification plugin: trayicon disabled\n");
     return;
+  }
 
   if(notify_config.trayicon_folder_specific) {
     guint id;
@@ -260,14 +973,22 @@ void notification_update_trayicon()
 
   notification_core_get_msg_count(list, &count);
 
+#ifdef G_OS_WIN32
+  if(!w32tray) {
+#else
   if(!trayicon) {
+#endif
 
 #ifdef NOTIFICATION_HOTKEYS
     notification_hotkeys_update_bindings();
 #endif
 
     old_icon = notification_trayicon_create();
+#ifdef G_OS_WIN32
+    if(!w32tray) {
+#else
     if(!trayicon) {
+#endif
       debug_print("Notification plugin: Could not create trayicon\n");
       return;
     }
@@ -277,7 +998,15 @@ void notification_update_trayicon()
   buf = g_strdup_printf(_("New %d, Unread: %d, Total: %d"),
 			count.new_msgs, count.unread_msgs,
 			count.total_msgs);
+#ifdef G_OS_WIN32
+  g_free(w32tray_tip_base);
+  w32tray_tip_base = buf;		/* keeps ownership */
+  w32tray_update_tooltip();
+  w32tray_update_state(count.new_msgs, count.unread_msgs);
+  return;
+#else
   gtk_status_icon_set_tooltip_text(trayicon, buf);
+#endif
 
   g_free(buf);
 
@@ -301,7 +1030,12 @@ void notification_update_trayicon()
       notification_pixbuf_get(NOTIFICATION_TRAYICON_NOMAIL+offset);
 
   if(new_icon != old_icon) {
+#ifdef G_OS_WIN32
+    /* new mail: red letter */
+    (void)new_icon;
+#else
     gtk_status_icon_set_from_pixbuf(trayicon, new_icon);
+#endif
     old_icon = new_icon;
   }
 }
@@ -401,6 +1135,10 @@ static GdkPixbuf* notification_trayicon_create(void)
 
   notification_trayicon_destroy();
 
+#ifdef G_OS_WIN32
+  if (!w32tray_create(trayicon_nomail))
+    return NULL;
+#else
   trayicon = gtk_status_icon_new_from_pixbuf(trayicon_nomail);
 
   g_signal_connect(G_OBJECT(trayicon), "activate",
@@ -409,6 +1147,7 @@ static GdkPixbuf* notification_trayicon_create(void)
 		   G_CALLBACK(notification_trayicon_on_popup_menu), NULL);
   g_signal_connect(G_OBJECT(trayicon), "size-changed",
 		   G_CALLBACK(notification_trayicon_on_size_changed), NULL);
+#endif
 
   /* Popup-Menu */
 	action_group = cm_menu_create_action_group("SysTrayiconPopup", trayicon_popup_menu_entries,
@@ -474,7 +1213,14 @@ static void notification_trayicon_on_popup_menu(GtkStatusIcon *status_icon,
 
   updating_menu = FALSE;
 
+#ifdef G_OS_WIN32
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  gtk_menu_popup(GTK_MENU(traymenu_popup), NULL, NULL, w32tray_menu_pos,
+                 NULL, 3, gtk_get_current_event_time());
+G_GNUC_END_IGNORE_DEPRECATIONS
+#else
   gtk_menu_popup_at_pointer(GTK_MENU(traymenu_popup), NULL);
+#endif
 }
 
 static gboolean notification_trayicon_on_size_changed(GtkStatusIcon *icon,
@@ -973,11 +1719,16 @@ gboolean notification_trayicon_is_available(void)
 	gboolean is_available;
 	is_available = FALSE;
 
+#ifdef G_OS_WIN32
+	if(w32tray && w32tray->added)
+		is_available = TRUE;
+#else
 	if(trayicon) {
 		if(gtk_status_icon_is_embedded(trayicon) &&
 			 gtk_status_icon_get_visible(trayicon))
 			is_available = TRUE;
 	}
+#endif
 
 	return is_available;
 }

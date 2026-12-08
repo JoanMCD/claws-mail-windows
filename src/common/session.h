@@ -160,7 +160,12 @@ struct _Session
 	SSLType ssl_type;
 	gchar *gnutls_priority;
 	gboolean use_tls_sni;
+	/* pending asynchronous TLS handshake (SSLAsyncHandshake *) */
+	gpointer tls_handshake;
 #endif
+	/* TRUE while session_start_tls() waits in a nested main loop; the
+	 * session must not be destroyed then */
+	gboolean sync_tls_busy;
 };
 
 void session_init		(Session	*session, 

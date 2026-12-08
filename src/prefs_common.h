@@ -475,6 +475,12 @@ struct _PrefsCommon
 	gboolean warn_queued_on_exit;
 
 	gint io_timeout_secs;
+	/* parallel POP3 retrieval (hidden prefs) */
+	gint inc_max_parallel;
+	gint inc_max_per_host;
+	gint inc_host_fail_threshold;
+	gint inc_host_backoff_mins;
+	gboolean inc_error_popup;
 
 	gboolean gtk_enable_accels;
 	

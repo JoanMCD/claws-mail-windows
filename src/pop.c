@@ -321,7 +321,10 @@ static gint pop3_getrange_last_recv(Pop3Session *session, const gchar *msg)
 {
 	gint last;
 
-	if (sscanf(msg, "%d", &last) == 0) {
+	/* the value comes from the server: a negative LAST made cur_msg
+	 * negative (out-of-bounds index into session->msg), and an empty
+	 * reply (sscanf() == EOF) left it uninitialised */
+	if (sscanf(msg, "%d", &last) != 1 || last < 0) {
 		log_warning(LOG_PROTOCOL, _("POP protocol error\n"));
 		session->error_val = PS_PROTOCOL;
 		return -1;

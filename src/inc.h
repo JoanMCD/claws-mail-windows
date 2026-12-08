@@ -61,8 +61,22 @@ struct _IncProgressDialog
 	GDateTime *progress_tv;
 	GDateTime *folder_tv;
 
-	GList *queue_list;	/* list of IncSession */
+	GList *queue_list;	/* list of IncSession waiting to be started */
 	gint cur_row;
+
+	/* parallel retrieval */
+	GList *active_list;	/* list of IncSession being retrieved */
+	guint sched_tag;	/* scheduler timer */
+	gboolean in_sched;	/* re-entrancy guard */
+	gboolean autocheck;	/* automatic check: honour server back-off */
+	gboolean cancelled;
+	gboolean stop_all;	/* fatal local error (disk full...) */
+	gint total_sessions;
+	gint finished_sessions;
+	gint new_msgs;
+	void (*done_func)	(gint new_msgs, gpointer data);
+	gpointer done_data;
+	GString *errors;	/* collected per run, shown non-modally */
 };
 
 struct _IncSession
@@ -73,9 +87,28 @@ struct _IncSession
 	gint cur_total_bytes;
 
 	gpointer data;
+
+	gint row;		/* row in the progress dialog list */
+	gchar *host;		/* lower-cased server name, for limits */
+	gboolean start_failed;
 };
 
 #define TIMEOUT_ITV	200
+
+/* invoked after a multi-account retrieval; source is an
+ * IncErrorsHookData * */
+#define INC_ERRORS_HOOKLIST "inc_errors_hooklist"
+
+typedef struct _IncErrorsHookData {
+	gboolean had_errors;
+	const gchar *text;	/* one line per problem, or NULL */
+	gboolean acknowledged;	/* the user closed the problem window */
+} IncErrorsHookData;
+
+/* window with the problems of the last run (never shown by itself on
+ * Windows; opened from the tray menu) */
+void inc_show_last_errors(void);
+gboolean inc_has_last_errors(void);
 
 void inc_mail			(MainWindow	*mainwin,
 				 gboolean	 notify);
@@ -107,6 +140,8 @@ void inc_progress_update	(Pop3Session	*session);
 void inc_pop_before_smtp	(PrefsAccount 	*acc);
 
 gboolean inc_is_active		(void);
+gboolean inc_is_running		(void);
+gboolean inc_is_running		(void);
 
 void inc_cancel_all		(void);
 

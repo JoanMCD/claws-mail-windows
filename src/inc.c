@@ -95,7 +95,11 @@ static void inc_progress_dialog_destroy	(IncProgressDialog	*inc_dialog);
 static IncSession *inc_session_new	(PrefsAccount		*account);
 static void inc_session_destroy		(IncSession		*session);
 static gint inc_start			(IncProgressDialog	*inc_dialog);
-static IncState inc_pop3_session_do	(IncSession		*session);
+static IncState inc_pop3_session_start	(IncSession		*session);
+static IncState inc_pop3_session_result	(IncSession		*session);
+static void inc_start_async		(IncProgressDialog	*inc_dialog,
+					 void (*done_func)(gint, gpointer),
+					 gpointer		 done_data);
 
 static void inc_progress_dialog_update	(IncProgressDialog	*inc_dialog,
 					 IncSession		*inc_session);
@@ -125,7 +129,8 @@ static gint inc_drop_message		(Pop3Session	*session,
 					 const gchar	*file);
 
 static void inc_put_error		(IncState	 istate,
-					 Pop3Session 	*session);
+					 Pop3Session	*session,
+					 IncProgressDialog *inc_dialog);
 
 static void inc_showlog_cb		(GtkWidget	*widget,
 					 gpointer	 data);
@@ -229,6 +234,12 @@ void inc_pop_before_smtp(PrefsAccount *acc)
 
 	mainwin = mainwindow_get_mainwindow();
 
+	if (acc->receive_in_progress) {
+		/* being retrieved right now: that login serves POP before SMTP */
+		debug_print("INC: POP before SMTP: account %d busy, skipping\n",
+			    acc->account_id);
+		return;
+	}
     	session = inc_session_new(acc);
     	if (!session) return;
 	POP3_SESSION(session->session)->pop_before_smtp = TRUE;
@@ -264,6 +275,11 @@ static gint inc_account_mail_real(MainWindow *mainwin, PrefsAccount *account)
 		folderview_check_new(FOLDER(account->folder));
 		return 0;
 	case A_POP3:
+		if (account->receive_in_progress) {
+			debug_print("INC: account %d already being retrieved\n",
+				    account->account_id);
+			return 0;
+		}
 		session = inc_session_new(account);
 		if (!session) return 0;
 		
@@ -314,6 +330,25 @@ gint inc_account_mail(MainWindow *mainwin, PrefsAccount *account)
 	inc_autocheck_timer_set();
 
 	return new_msgs;
+}
+
+typedef struct _IncListDone {
+	MainWindow *mainwin;
+	gint new_msgs;		/* from IMAP/NNTP/local accounts */
+	gboolean autocheck;
+	gboolean notify;
+} IncListDone;
+
+static void inc_account_list_done(gint new_msgs, gpointer data)
+{
+	IncListDone *done = (IncListDone *)data;
+
+	new_msgs += done->new_msgs;
+	inc_update_stats(new_msgs);
+	inc_finished(done->mainwin, new_msgs > 0, done->autocheck);
+	main_window_unlock(done->mainwin);
+	inc_notify_cmd(new_msgs, done->notify);
+	g_free(done);
 }
 
 void inc_account_list_mail(MainWindow *mainwin, GList *account_list, gboolean autocheck,
@@ -399,14 +434,25 @@ void inc_account_list_mail(MainWindow *mainwin, GList *account_list, gboolean au
 
 
 	if (queue_list) {
+		IncListDone *done = g_new0(IncListDone, 1);
+
+		done->mainwin = mainwin;
+		done->new_msgs = new_msgs;
+		done->autocheck = autocheck;
+		done->notify = notify;
+
 		inc_dialog = inc_progress_dialog_create(autocheck);
 		inc_dialog->queue_list = queue_list;
 		inc_dialog->mainwin = mainwin;
+		inc_dialog->autocheck = autocheck;
 		inc_progress_dialog_set_list(inc_dialog);
 
 		toolbar_main_set_sensitive(mainwin);
 		main_window_set_menu_sensitive(mainwin);
-		new_msgs += inc_start(inc_dialog);
+
+		/* returns at once; the main window stays usable */
+		inc_start_async(inc_dialog, inc_account_list_done, done);
+		return;
 	}
 
 	inc_update_stats(new_msgs);
@@ -530,6 +576,7 @@ static void inc_progress_dialog_set_list(IncProgressDialog *inc_dialog)
 		Pop3Session *pop3_session = POP3_SESSION(session->session);
 
 		session->data = inc_dialog;
+		session->row = inc_dialog->total_sessions++;
 
 		progress_dialog_list_set(inc_dialog->dialog,
 					 -1, NULL,
@@ -577,6 +624,7 @@ static IncSession *inc_session_new(PrefsAccount *account)
 
 	session->session = pop3_session_new(account);
 	session->session->data = session;
+	session->host = g_ascii_strdown(account->recv_server, -1);
 	POP3_SESSION(session->session)->drop_message = inc_drop_message;
 	session_set_recv_message_notify(session->session,
 					inc_recv_message, session);
@@ -594,6 +642,7 @@ static void inc_session_destroy(IncSession *session)
 	cm_return_if_fail(session != NULL);
 
 	session_destroy(session->session);
+	g_free(session->host);
 	g_free(session);
 }
 
@@ -609,25 +658,574 @@ static gint pop3_get_port(Pop3Session *pop3_session)
 #endif
 }
 
-static gint inc_start(IncProgressDialog *inc_dialog)
+/* ------------------------------------------------------------------
+ * Parallel retrieval
+ *
+ * POP3 sessions are event driven (GLib main loop), so several of them can
+ * run at the same time without extra threads.  A small scheduler starts up
+ * to inc_max_parallel sessions (at most inc_max_per_host against the same
+ * server, so providers like GMX don't throttle us) and polls them every
+ * 100 ms; finished sessions are filtered and stored one at a time in the
+ * main thread, exactly as before.
+ *
+ * Servers that fail inc_host_fail_threshold times in a row (connect error,
+ * timeout, ...) are skipped by automatic checks for inc_host_backoff_mins.
+ * ------------------------------------------------------------------ */
+
+#define INC_SCHED_INTERVAL	100
+
+/* Completion (filtering, moving messages) may run nested main loops;
+ * one completion at a time across all receive dialogs. */
+static gboolean inc_sched_busy = FALSE;
+
+typedef struct _IncHostState {
+	gint fails;
+	time_t paused_until;
+} IncHostState;
+
+static GHashTable *inc_host_states = NULL;
+
+static IncHostState *inc_host_state_get(const gchar *host)
+{
+	IncHostState *st;
+
+	if (!inc_host_states)
+		inc_host_states = g_hash_table_new_full(g_str_hash, g_str_equal,
+							g_free, g_free);
+	st = g_hash_table_lookup(inc_host_states, host);
+	if (!st) {
+		st = g_new0(IncHostState, 1);
+		g_hash_table_insert(inc_host_states, g_strdup(host), st);
+	}
+	return st;
+}
+
+static gboolean inc_host_paused(const gchar *host, time_t *until)
+{
+	IncHostState *st;
+
+	if (!host || !inc_host_states)
+		return FALSE;
+	st = g_hash_table_lookup(inc_host_states, host);
+	if (!st || st->paused_until <= time(NULL))
+		return FALSE;
+	if (until)
+		*until = st->paused_until;
+	return TRUE;
+}
+
+static void inc_host_record_result(const gchar *host, IncState state)
+{
+	IncHostState *st;
+
+	if (!host)
+		return;
+	st = inc_host_state_get(host);
+
+	switch (state) {
+	case INC_CONNECT_ERROR:
+	case INC_TIMEOUT:
+	case INC_SOCKET_ERROR:
+	case INC_EOF:
+		st->fails++;
+		if (prefs_common.inc_host_fail_threshold > 0 &&
+		    prefs_common.inc_host_backoff_mins > 0 &&
+		    st->fails >= prefs_common.inc_host_fail_threshold &&
+		    st->paused_until <= time(NULL)) {
+			st->paused_until = time(NULL) +
+				(time_t)prefs_common.inc_host_backoff_mins * 60;
+			log_warning(LOG_PROTOCOL,
+				_("POP3 server %s failed %d times in a row; "
+				  "automatic checks will skip it for %d minutes\n"),
+				host, st->fails, prefs_common.inc_host_backoff_mins);
+		}
+		break;
+	case INC_CANCEL:
+		break;
+	default:
+		/* server answered: reset */
+		st->fails = 0;
+		st->paused_until = 0;
+		break;
+	}
+}
+
+static gint inc_count_host(GList *list, const gchar *host)
+{
+	gint n = 0;
+
+	for (; list != NULL; list = list->next) {
+		IncSession *s = list->data;
+		if (s->host && host && !strcmp(s->host, host))
+			n++;
+	}
+	return n;
+}
+
+#define SET_PIXMAP_AND_TEXT(row, pix, str)				   \
+{									   \
+	progress_dialog_list_set(inc_dialog->dialog,			   \
+				 row,					   \
+				 pix,					   \
+				 NULL,					   \
+				 str);					   \
+}
+
+static void inc_sched_update_label(IncProgressDialog *inc_dialog)
+{
+	gint active = g_list_length(inc_dialog->active_list);
+	gint waiting = g_list_length(inc_dialog->queue_list);
+	gchar *buf;
+
+	if (inc_dialog->total_sessions > 0)
+		progress_dialog_set_fraction(inc_dialog->dialog,
+			(gfloat)inc_dialog->finished_sessions /
+			(gfloat)inc_dialog->total_sessions);
+
+	if (active <= 1)
+		return;	/* single session: its own detailed label is shown */
+
+	buf = g_strdup_printf(_("Retrieving from %d accounts in parallel "
+				"(%d waiting, %d of %d done)"),
+			      active, waiting, inc_dialog->finished_sessions,
+			      inc_dialog->total_sessions);
+	progress_dialog_set_label(inc_dialog->dialog, buf);
+	g_free(buf);
+}
+
+/* Drops sessions that were not started yet (after cancel / fatal error) */
+static void inc_drop_pending(IncProgressDialog *inc_dialog)
+{
+	while (inc_dialog->queue_list != NULL) {
+		IncSession *session = inc_dialog->queue_list->data;
+
+		SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
+		inc_dialog->queue_list =
+			g_list_remove(inc_dialog->queue_list, session);
+		inc_session_destroy(session);
+		inc_dialog->finished_sessions++;
+	}
+}
+
+/* Post-processing of one finished session (was the loop body of inc_start) */
+static void inc_session_complete(IncProgressDialog *inc_dialog,
+				 IncSession *session)
+{
+	Pop3Session *pop3_session = POP3_SESSION(session->session);
+	IncState inc_state;
+	gchar *msg;
+	FolderItem *processing, *inbox;
+	GSList *msglist, *msglist_element;
+	GSList *filtered, *unfiltered;
+
+	inc_dialog->active_list = g_list_remove(inc_dialog->active_list, session);
+
+	if (session->start_failed)
+		inc_state = session->inc_state;
+	else
+		inc_state = inc_pop3_session_result(session);
+
+	inc_host_record_result(session->host, inc_state);
+
+	switch (inc_state) {
+	case INC_SUCCESS:
+		if (pop3_session->cur_total_num > 0)
+			msg = g_strdup_printf(
+				ngettext("Done (%d message (%s) received)",
+					 "Done (%d messages (%s) received)",
+				 pop3_session->cur_total_num),
+				 pop3_session->cur_total_num,
+				 to_human_readable((goffset)pop3_session->cur_total_recv_bytes));
+		else
+			msg = g_strdup_printf(_("Done (no new messages)"));
+		SET_PIXMAP_AND_TEXT(session->row, okpix, msg);
+		g_free(msg);
+		break;
+	case INC_CONNECT_ERROR:
+		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Connection failed"));
+		break;
+	case INC_AUTH_FAILED:
+		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Auth failed"));
+		if (pop3_session->ac_prefs->session_passwd) {
+			g_free(pop3_session->ac_prefs->session_passwd);
+			pop3_session->ac_prefs->session_passwd = NULL;
+		}
+		break;
+	case INC_LOCKED:
+		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Locked"));
+		break;
+	case INC_ERROR:
+	case INC_NO_SPACE:
+	case INC_IO_ERROR:
+	case INC_SOCKET_ERROR:
+	case INC_EOF:
+		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Error"));
+		break;
+	case INC_TIMEOUT:
+		SET_PIXMAP_AND_TEXT(session->row, errorpix, _("Timeout"));
+		break;
+	case INC_CANCEL:
+		SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
+		break;
+	default:
+		break;
+	}
+
+	if (pop3_session->error_val == PS_AUTHFAIL) {
+		if(prefs_common.show_recv_err_dialog) {
+			if((prefs_common.recv_dialog_mode == RECV_DIALOG_ALWAYS) ||
+			    ((prefs_common.recv_dialog_mode == RECV_DIALOG_MANUAL) && focus_window))
+				manage_window_focus_in(inc_dialog->dialog->window, NULL, NULL);
+		}
+	}
+
+	/* CLAWS: perform filtering actions on dropped message */
+	/* CLAWS: get default inbox (perhaps per account) */
+	if (pop3_session->ac_prefs->inbox) {
+		/* CLAWS: get destination folder / mailbox */
+		inbox = folder_find_item_from_identifier(pop3_session->ac_prefs->inbox);
+		if (!inbox)
+			inbox = folder_get_default_inbox();
+	} else
+		inbox = folder_get_default_inbox();
+
+	/* get list of messages in processing (one folder per account) */
+	processing = folder_get_default_processing(pop3_session->ac_prefs->account_id);
+	folder_item_scan(processing);
+	msglist = folder_item_get_msg_list(processing);
+
+	/* process messages */
+	folder_item_update_freeze();
+
+	procmsg_msglist_filter(msglist, pop3_session->ac_prefs,
+			&filtered, &unfiltered,
+			pop3_session->ac_prefs->filter_on_recv);
+
+	filtering_move_and_copy_msgs(msglist);
+	if (unfiltered != NULL)
+		folder_item_move_msgs(inbox, unfiltered);
+
+	for(msglist_element = msglist; msglist_element != NULL;
+	    msglist_element = msglist_element->next) {
+		procmsg_msginfo_free((MsgInfo**)&(msglist_element->data));
+	}
+	folder_item_update_thaw();
+
+	g_slist_free(msglist);
+	g_slist_free(filtered);
+	g_slist_free(unfiltered);
+
+	inc_dialog->new_msgs += pop3_session->cur_total_num;
+
+	pop3_write_uidl_list(pop3_session);
+
+	if (inc_state != INC_SUCCESS && inc_state != INC_CANCEL) {
+		inc_put_error(inc_state, pop3_session, inc_dialog);
+		if (inc_state == INC_NO_SPACE ||
+		    inc_state == INC_IO_ERROR) {
+			GList *cur;
+
+			inc_dialog->stop_all = TRUE;
+			for (cur = inc_dialog->active_list; cur != NULL; cur = cur->next)
+				((IncSession *)cur->data)->inc_state = INC_CANCEL;
+		}
+	}
+	folder_item_free_cache(processing, TRUE);
+
+	inc_session_destroy(session);
+	inc_dialog->finished_sessions++;
+}
+
+/* Starts as many waiting sessions as the limits allow */
+static void inc_sched_fill(IncProgressDialog *inc_dialog)
+{
+	gint max_par = MAX(1, prefs_common.inc_max_parallel);
+	gint max_host = prefs_common.inc_max_per_host > 0 ?
+			prefs_common.inc_max_per_host : max_par;
+	GList *cur = inc_dialog->queue_list;
+
+	while (cur != NULL && !inc_dialog->cancelled && !inc_dialog->stop_all &&
+	       (gint)g_list_length(inc_dialog->active_list) < max_par) {
+		IncSession *session = cur->data;
+		GList *next = cur->next;
+		time_t until;
+
+		if (inc_dialog->autocheck &&
+		    inc_host_paused(session->host, &until)) {
+			gchar *buf, *tstr;
+			GDateTime *dt = g_date_time_new_from_unix_local(until);
+
+			tstr = g_date_time_format(dt, "%H:%M");
+			g_date_time_unref(dt);
+			buf = g_strdup_printf(_("Skipped (server paused until %s)"), tstr);
+			SET_PIXMAP_AND_TEXT(session->row, errorpix, buf);
+			log_message(LOG_PROTOCOL, _("Account '%s': skipped, server %s paused until %s\n"),
+				    POP3_SESSION(session->session)->ac_prefs->account_name,
+				    session->host, tstr);
+			if (!inc_dialog->errors)
+				inc_dialog->errors = g_string_new(NULL);
+			g_string_append_printf(inc_dialog->errors, "%s: %s\n",
+				POP3_SESSION(session->session)->ac_prefs->account_name, buf);
+			g_free(buf);
+			g_free(tstr);
+			inc_dialog->queue_list =
+				g_list_delete_link(inc_dialog->queue_list, cur);
+			inc_session_destroy(session);
+			inc_dialog->finished_sessions++;
+			cur = next;
+			continue;
+		}
+
+		if (inc_count_host(inc_dialog->active_list, session->host) >= max_host) {
+			cur = next;
+			continue;
+		}
+
+		inc_dialog->queue_list = g_list_delete_link(inc_dialog->queue_list, cur);
+		inc_dialog->active_list = g_list_append(inc_dialog->active_list, session);
+
+		SET_PIXMAP_AND_TEXT(session->row, currentpix, _("Retrieving"));
+		progress_dialog_scroll_to_row(inc_dialog->dialog, session->row);
+
+		if (inc_pop3_session_start(session) != INC_SUCCESS)
+			session->start_failed = TRUE;
+
+		/* a dialog shown while starting may have cancelled us */
+		if (inc_dialog->cancelled)
+			break;
+		cur = next;
+	}
+}
+
+/* One non-modal window listing the problems of the last run.  It is
+ * replaced by the next run and closed automatically by an error-free one,
+ * so windows never pile up and nothing waits for a click. */
+static GtkWidget *inc_error_window = NULL;
+static gchar *inc_last_errors = NULL;
+static gchar *inc_last_errors_time = NULL;
+static gboolean inc_error_window_replacing = FALSE;
+
+static void inc_error_window_destroyed(GtkWidget *widget, gpointer data)
+{
+	IncErrorsHookData hd;
+
+	inc_error_window = NULL;
+	if (inc_error_window_replacing || !inc_last_errors)
+		return;
+	/* closed by the user: problems seen, stop the alarm */
+	hd.had_errors = TRUE;
+	hd.text = inc_last_errors;
+	hd.acknowledged = TRUE;
+	hooks_invoke(INC_ERRORS_HOOKLIST, &hd);
+}
+
+gboolean inc_has_last_errors(void)
+{
+	return inc_last_errors != NULL && *inc_last_errors;
+}
+
+static void inc_error_window_open(gboolean focus);
+
+static void inc_error_window_response(GtkDialog *dialog, gint response,
+				      gpointer data)
+{
+	if (response == 1) {
+		MainWindow *mainwin = mainwindow_get_mainwindow();
+		if (mainwin && mainwin->logwin)
+			log_window_show(mainwin->logwin);
+	}
+	gtk_widget_destroy(GTK_WIDGET(dialog));
+}
+
+static void inc_error_window_close(void)
+{
+	if (inc_error_window) {
+		inc_error_window_replacing = TRUE;
+		gtk_widget_destroy(inc_error_window);
+		inc_error_window_replacing = FALSE;
+		inc_error_window = NULL;
+	}
+}
+
+static void inc_error_window_open(gboolean focus)
+{
+	inc_error_window_close();
+	if (!inc_has_last_errors())
+		return;
+
+	inc_error_window = gtk_message_dialog_new(NULL, 0,
+				GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+				_("Problems while retrieving mail (%s)"),
+				inc_last_errors_time ? inc_last_errors_time : "");
+	gtk_message_dialog_format_secondary_text(
+		GTK_MESSAGE_DIALOG(inc_error_window), "%s", inc_last_errors);
+	gtk_dialog_add_buttons(GTK_DIALOG(inc_error_window),
+			       _("_View log"), 1, _("_Close"), GTK_RESPONSE_CLOSE,
+			       NULL);
+	gtk_window_set_title(GTK_WINDOW(inc_error_window), _("Claws Mail"));
+	gtk_window_set_modal(GTK_WINDOW(inc_error_window), FALSE);
+	g_signal_connect(inc_error_window, "response",
+			 G_CALLBACK(inc_error_window_response), NULL);
+	g_signal_connect(inc_error_window, "destroy",
+			 G_CALLBACK(inc_error_window_destroyed), NULL);
+	if (focus)
+		gtk_window_present(GTK_WINDOW(inc_error_window));
+	else
+		gtk_widget_show(inc_error_window);
+}
+
+void inc_show_last_errors(void)
+{
+	inc_error_window_open(TRUE);
+}
+
+/* remember the problems of the last full run; the window opens by itself
+ * only if enabled (never by default on Windows: the tray icon shows it) */
+static void inc_show_error_summary(GString *errors)
+{
+	GDateTime *dt;
+
+	g_free(inc_last_errors);
+	inc_last_errors = NULL;
+	g_free(inc_last_errors_time);
+	inc_last_errors_time = NULL;
+	if (errors != NULL && errors->len > 0) {
+		inc_last_errors = g_strdup(errors->str);
+		dt = g_date_time_new_now_local();
+		inc_last_errors_time = g_date_time_format(dt, "%H:%M");
+		g_date_time_unref(dt);
+	}
+
+	if (!inc_has_last_errors()) {
+		inc_error_window_close();
+		return;
+	}
+	if (inc_error_window)	/* already open: refresh content */
+		inc_error_window_open(FALSE);
+	else if (prefs_common.inc_error_popup)
+		inc_error_window_open(FALSE);
+}
+
+static void inc_sched_finish(IncProgressDialog *inc_dialog)
+{
+	void (*done_func)(gint, gpointer) = inc_dialog->done_func;
+	gpointer done_data = inc_dialog->done_data;
+	gint new_msgs = inc_dialog->new_msgs;
+	gchar *fin_msg;
+
+	if (new_msgs > 0)
+		fin_msg = g_strdup_printf(ngettext("Finished (%d new message)",
+					  	   "Finished (%d new messages)",
+					  	   new_msgs), new_msgs);
+	else
+		fin_msg = g_strdup_printf(_("Finished (no new messages)"));
+
+	progress_dialog_set_label(inc_dialog->dialog, fin_msg);
+	progress_dialog_set_fraction(inc_dialog->dialog, 1.0);
+
+	/* only full runs (several accounts) replace/close the summary; a
+	 * single-account check must not hide other servers' problems */
+	if (inc_dialog->total_sessions > 1 || inc_dialog->errors) {
+		IncErrorsHookData hd;
+
+		hd.had_errors = inc_dialog->errors != NULL &&
+				inc_dialog->errors->len > 0;
+		hd.text = hd.had_errors ? inc_dialog->errors->str : NULL;
+		hd.acknowledged = FALSE;
+
+		inc_show_error_summary(inc_dialog->errors);
+		/* e.g. the tray icon blinks and lists the problems */
+		hooks_invoke(INC_ERRORS_HOOKLIST, &hd);
+	}
+	if (inc_dialog->errors) {
+		g_string_free(inc_dialog->errors, TRUE);
+		inc_dialog->errors = NULL;
+	}
+
+	if (prefs_common.close_recv_dialog || !inc_dialog->show_dialog)
+		inc_progress_dialog_destroy(inc_dialog);
+	else {
+		gtk_window_set_title(GTK_WINDOW(inc_dialog->dialog->window),
+				     fin_msg);
+		gtk_button_set_label(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
+				     _("_Close"));
+		gtk_button_set_image(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
+			gtk_image_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON));
+	}
+
+	g_free(fin_msg);
+
+	if (done_func)
+		done_func(new_msgs, done_data);
+}
+
+static gboolean inc_sched_tick(gpointer data)
+{
+	IncProgressDialog *inc_dialog = (IncProgressDialog *)data;
+	GList *copy, *cur;
+
+	if (inc_dialog->in_sched || inc_sched_busy)
+		return G_SOURCE_CONTINUE;
+	/* Windows is moving/resizing a window or showing a menu: filtering and
+	 * storing mail would pump events inside that modal loop (stuck mouse
+	 * capture); network transfers keep running, finish them afterwards */
+	if (gtkut_w32_in_modal_loop())
+		return G_SOURCE_CONTINUE;
+	inc_dialog->in_sched = TRUE;
+	inc_sched_busy = TRUE;
+
+	copy = g_list_copy(inc_dialog->active_list);
+	for (cur = copy; cur != NULL; cur = cur->next) {
+		IncSession *session = cur->data;
+
+		if (!g_list_find(inc_dialog->active_list, session))
+			continue;
+		if (session->session->sync_tls_busy)
+			continue;	/* STARTTLS handshake in progress: retry later */
+		if (session->start_failed ||
+		    session->inc_state == INC_CANCEL ||
+		    !session_is_running(session->session))
+			inc_session_complete(inc_dialog, session);
+	}
+	g_list_free(copy);
+
+	if (inc_dialog->cancelled || inc_dialog->stop_all)
+		inc_drop_pending(inc_dialog);
+	else
+		inc_sched_fill(inc_dialog);
+
+	inc_sched_update_label(inc_dialog);
+	inc_dialog->in_sched = FALSE;
+	inc_sched_busy = FALSE;
+
+	if (inc_dialog->queue_list == NULL && inc_dialog->active_list == NULL) {
+		inc_dialog->sched_tag = 0;
+		inc_sched_finish(inc_dialog);
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+/* Starts retrieval for all sessions in inc_dialog->queue_list and returns
+ * immediately; done_func(new_msgs, done_data) is called when all are done. */
+static void inc_start_async(IncProgressDialog *inc_dialog,
+			    void (*done_func)(gint, gpointer),
+			    gpointer done_data)
 {
 	IncSession *session;
 	GList *qlist;
 	Pop3Session *pop3_session;
-	IncState inc_state;
-	gint new_msgs = 0;
-	gchar *msg;
-	gchar *fin_msg;
-	FolderItem *processing, *inbox;
-	GSList *msglist, *msglist_element;
-	gboolean cancelled = FALSE;
 
+	inc_dialog->done_func = done_func;
+	inc_dialog->done_data = done_data;
+
+	/* ask for missing passwords up front (may show dialogs) */
 	qlist = inc_dialog->queue_list;
-	while (qlist != NULL) {
+	while (qlist != NULL && !inc_dialog->cancelled) {
 		GList *next = qlist->next;
 
 		session = qlist->data;
-		pop3_session = POP3_SESSION(session->session); 
+		pop3_session = POP3_SESSION(session->session);
 		pop3_session->user = g_strdup(pop3_session->ac_prefs->userid);
 
 		if (inc_dialog->show_dialog)
@@ -635,7 +1233,7 @@ static gint inc_start(IncProgressDialog *inc_dialog)
 				(inc_dialog->dialog->window,
 				 NULL, NULL);
 #ifdef USE_OAUTH2
-		if(pop3_session->ac_prefs->use_pop_auth && 
+		if(pop3_session->ac_prefs->use_pop_auth &&
 		   pop3_session->ac_prefs->pop_auth_type == POPAUTH_OAUTH2)
 		     oauth2_check_passwds (pop3_session->ac_prefs);
 #endif
@@ -646,7 +1244,17 @@ static gint inc_start(IncProgressDialog *inc_dialog)
 					&(pop3_session->pass))) {
 			/* NOP */;
 		} else if ((pop3_session->pass = passwd_store_get_account(
-						pop3_session->ac_prefs->account_id, PWS_ACCOUNT_RECV)) == NULL) {
+						pop3_session->ac_prefs->account_id, PWS_ACCOUNT_RECV)) == NULL &&
+			   inc_dialog->autocheck &&
+			   pop3_session->ac_prefs->session_passwd == NULL) {
+			/* background check: a modal password prompt would block
+			 * all other accounts; report it instead */
+			if (!inc_dialog->errors)
+				inc_dialog->errors = g_string_new(NULL);
+			g_string_append_printf(inc_dialog->errors, "%s: %s\n",
+				pop3_session->ac_prefs->account_name,
+				_("no saved password, use \"Get from all accounts\""));
+		} else if (pop3_session->pass == NULL) {
 			gchar *pass;
 
 			pass = input_dialog_query_password_keep
@@ -667,189 +1275,65 @@ static gint inc_start(IncProgressDialog *inc_dialog)
 		qlist = next;
 	}
 
-#define SET_PIXMAP_AND_TEXT(pix, str)					   \
-{									   \
-	progress_dialog_list_set(inc_dialog->dialog,			   \
-				 inc_dialog->cur_row,			   \
-				 pix,					   \
-				 NULL,					   \
-				 str);					   \
-}
+	/* drop accounts whose password prompt was cancelled */
+	qlist = inc_dialog->queue_list;
+	while (qlist != NULL) {
+		GList *next = qlist->next;
 
-	for (; inc_dialog->queue_list != NULL && !cancelled; inc_dialog->cur_row++) {
-		session = inc_dialog->queue_list->data;
-		pop3_session = POP3_SESSION(session->session);
-		GSList *filtered, *unfiltered;
-
-		if (pop3_session->pass == NULL) {
-			SET_PIXMAP_AND_TEXT(okpix, _("Cancelled"));
+		session = qlist->data;
+		if (POP3_SESSION(session->session)->pass == NULL) {
+			SET_PIXMAP_AND_TEXT(session->row, okpix, _("Cancelled"));
 			inc_dialog->queue_list =
-				g_list_remove(inc_dialog->queue_list, session);
+				g_list_delete_link(inc_dialog->queue_list, qlist);
 			inc_session_destroy(session);
-			continue;
+			inc_dialog->finished_sessions++;
 		}
-
-		inc_progress_dialog_clear(inc_dialog);
-		progress_dialog_scroll_to_row(inc_dialog->dialog,
-					      inc_dialog->cur_row);
-
-		SET_PIXMAP_AND_TEXT(currentpix, _("Retrieving"));
-
-		/* begin POP3 session */
-		inc_state = inc_pop3_session_do(session);
-
-		switch (inc_state) {
-		case INC_SUCCESS:
-			if (pop3_session->cur_total_num > 0)
-				msg = g_strdup_printf(
-					ngettext("Done (%d message (%s) received)",
-						 "Done (%d messages (%s) received)",
-					 pop3_session->cur_total_num),
-					 pop3_session->cur_total_num,
-					 to_human_readable((goffset)pop3_session->cur_total_recv_bytes));
-			else
-				msg = g_strdup_printf(_("Done (no new messages)"));
-			SET_PIXMAP_AND_TEXT(okpix, msg);
-			g_free(msg);
-			break;
-		case INC_CONNECT_ERROR:
-			SET_PIXMAP_AND_TEXT(errorpix, _("Connection failed"));
-			break;
-		case INC_AUTH_FAILED:
-			SET_PIXMAP_AND_TEXT(errorpix, _("Auth failed"));
-			if (pop3_session->ac_prefs->session_passwd) {
-				g_free(pop3_session->ac_prefs->session_passwd);
-				pop3_session->ac_prefs->session_passwd = NULL;
-			}
-			break;
-		case INC_LOCKED:
-			SET_PIXMAP_AND_TEXT(errorpix, _("Locked"));
-			break;
-		case INC_ERROR:
-		case INC_NO_SPACE:
-		case INC_IO_ERROR:
-		case INC_SOCKET_ERROR:
-		case INC_EOF:
-			SET_PIXMAP_AND_TEXT(errorpix, _("Error"));
-			break;
-		case INC_TIMEOUT:
-			SET_PIXMAP_AND_TEXT(errorpix, _("Timeout"));
-			break;
-		case INC_CANCEL:
-			SET_PIXMAP_AND_TEXT(okpix, _("Cancelled"));
-			if (!inc_dialog->show_dialog)
-				cancelled = TRUE;
-			break;
-		default:
-			break;
-		}
-		
-		if (pop3_session->error_val == PS_AUTHFAIL) {
-			if(prefs_common.show_recv_err_dialog) {
-				if((prefs_common.recv_dialog_mode == RECV_DIALOG_ALWAYS) ||
-				    ((prefs_common.recv_dialog_mode == RECV_DIALOG_MANUAL) && focus_window))
-					manage_window_focus_in(inc_dialog->dialog->window, NULL, NULL);
-			}
-		}
-
-		/* CLAWS: perform filtering actions on dropped message */
-		/* CLAWS: get default inbox (perhaps per account) */
-		if (pop3_session->ac_prefs->inbox) {
-			/* CLAWS: get destination folder / mailbox */
-			inbox = folder_find_item_from_identifier(pop3_session->ac_prefs->inbox);
-			if (!inbox)
-				inbox = folder_get_default_inbox();
-		} else
-			inbox = folder_get_default_inbox();
-
-		/* get list of messages in processing */
-		processing = folder_get_default_processing(pop3_session->ac_prefs->account_id);
-		folder_item_scan(processing);
-		msglist = folder_item_get_msg_list(processing);
-
-		/* process messages */
-		folder_item_update_freeze();
-		
-		procmsg_msglist_filter(msglist, pop3_session->ac_prefs, 
-				&filtered, &unfiltered, 
-				pop3_session->ac_prefs->filter_on_recv);
-
-		filtering_move_and_copy_msgs(msglist);
-		if (unfiltered != NULL)		
-			folder_item_move_msgs(inbox, unfiltered);
-
-		for(msglist_element = msglist; msglist_element != NULL; 
-		    msglist_element = msglist_element->next) {
-			procmsg_msginfo_free((MsgInfo**)&(msglist_element->data));
-		}
-		folder_item_update_thaw();
-		
-		g_slist_free(msglist);
-		g_slist_free(filtered);
-		g_slist_free(unfiltered);
-
-		statusbar_pop_all();
-
-		new_msgs += pop3_session->cur_total_num;
-
-		pop3_write_uidl_list(pop3_session);
-
-		if (inc_state != INC_SUCCESS && inc_state != INC_CANCEL) {
-			if (inc_dialog->show_dialog)
-				manage_window_focus_in
-					(inc_dialog->dialog->window,
-					 NULL, NULL);
-			inc_put_error(inc_state, pop3_session);
-			if (inc_dialog->show_dialog)
-				manage_window_focus_out
-					(inc_dialog->dialog->window,
-					 NULL, NULL);
-			if (inc_state == INC_NO_SPACE ||
-			    inc_state == INC_IO_ERROR)
-				break;
-		}
-		folder_item_free_cache(processing, TRUE);
-
-		inc_session_destroy(session);
-		inc_dialog->queue_list =
-			g_list_remove(inc_dialog->queue_list, session);
+		qlist = next;
 	}
+
+	inc_progress_dialog_clear(inc_dialog);
+
+	if (!inc_sched_busy) {
+		inc_dialog->in_sched = TRUE;
+		inc_sched_busy = TRUE;
+		inc_sched_fill(inc_dialog);
+		inc_sched_update_label(inc_dialog);
+		inc_dialog->in_sched = FALSE;
+		inc_sched_busy = FALSE;
+	}	/* else: the first tick starts the sessions */
+
+	inc_dialog->sched_tag = g_timeout_add(INC_SCHED_INTERVAL,
+					      inc_sched_tick, inc_dialog);
+}
 
 #undef SET_PIXMAP_AND_TEXT
 
-	if (new_msgs > 0)
-		fin_msg = g_strdup_printf(ngettext("Finished (%d new message)",
-					  	   "Finished (%d new messages)",
-					  	   new_msgs), new_msgs);
-	else
-		fin_msg = g_strdup_printf(_("Finished (no new messages)"));
+typedef struct _IncSyncWait {
+	gboolean done;
+	gint new_msgs;
+} IncSyncWait;
 
-	progress_dialog_set_label(inc_dialog->dialog, fin_msg);
+static void inc_sync_done(gint new_msgs, gpointer data)
+{
+	IncSyncWait *w = (IncSyncWait *)data;
 
-	while (inc_dialog->queue_list != NULL) {
-		session = inc_dialog->queue_list->data;
-		inc_session_destroy(session);
-		inc_dialog->queue_list =
-			g_list_remove(inc_dialog->queue_list, session);
-	}
-
-	if (prefs_common.close_recv_dialog || !inc_dialog->show_dialog)
-		inc_progress_dialog_destroy(inc_dialog);
-	else {
-		gtk_window_set_title(GTK_WINDOW(inc_dialog->dialog->window),
-				     fin_msg);
-		gtk_button_set_label(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
-				     _("_Close"));
-		gtk_button_set_image(GTK_BUTTON(inc_dialog->dialog->cancel_btn),
-			gtk_image_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON));
-	}
-
-	g_free(fin_msg);
-
-	return new_msgs;
+	w->new_msgs = new_msgs;
+	w->done = TRUE;
 }
 
-static IncState inc_pop3_session_do(IncSession *session)
+/* Synchronous wrapper (single account, POP before SMTP) */
+static gint inc_start(IncProgressDialog *inc_dialog)
+{
+	IncSyncWait w = { FALSE, 0 };
+
+	inc_start_async(inc_dialog, inc_sync_done, &w);
+	while (!w.done)
+		gtk_main_iteration();
+
+	return w.new_msgs;
+}
+
+static IncState inc_pop3_session_start(IncSession *session)
 {
 	Pop3Session *pop3_session = POP3_SESSION(session->session);
 	IncProgressDialog *inc_dialog = (IncProgressDialog *)session->data;
@@ -889,8 +1373,10 @@ static IncState inc_pop3_session_do(IncSession *session)
 			  "server? The communication would not be "
 			  "secure."),
 			NULL, _("_Cancel"), NULL, _("Con_tinue connecting"), NULL, NULL,
-			ALERTFOCUS_FIRST, FALSE, NULL, ALERT_WARNING) != G_ALERTALTERNATE)
+			ALERTFOCUS_FIRST, FALSE, NULL, ALERT_WARNING) != G_ALERTALTERNATE) {
+			session->inc_state = INC_CANCEL;
 			return INC_CANCEL;
+		}
 	}
 #endif
 
@@ -940,9 +1426,13 @@ static IncState inc_pop3_session_do(IncSession *session)
 		return INC_CONNECT_ERROR;
 	}
 
-	while (session_is_running(SESSION(pop3_session)) &&
-	       session->inc_state != INC_CANCEL)
-		gtk_main_iteration();
+	return INC_SUCCESS;
+}
+
+/* Maps the final session state to an IncState and disconnects */
+static IncState inc_pop3_session_result(IncSession *session)
+{
+	Pop3Session *pop3_session = POP3_SESSION(session->session);
 
 	if (session->inc_state == INC_SUCCESS) {
 		switch (pop3_session->error_val) {
@@ -1006,6 +1496,9 @@ static void inc_progress_dialog_set_label(IncProgressDialog *inc_dialog,
 
 	session = POP3_SESSION(inc_session->session);
 
+	if (g_list_length(inc_dialog->active_list) > 1)
+		return;	/* summary label is maintained by the scheduler */
+
 	switch (session->state) {
 	case POP3_GREETING:
 		break;
@@ -1057,6 +1550,22 @@ static void inc_progress_dialog_set_progress(IncProgressDialog *inc_dialog,
 
 	if (!pop3_session->new_msg_exist) return;
 
+	if (g_list_length(inc_dialog->active_list) > 1) {
+		/* several accounts in parallel: per-row status only */
+		if (pop3_session->cur_total_num > 0) {
+			g_snprintf(buf, sizeof(buf),
+				   ngettext("Retrieving (%d message (%s) received)",
+				   	    "Retrieving (%d messages (%s) received)",
+					    pop3_session->cur_total_num),
+				   pop3_session->cur_total_num,
+				   to_human_readable
+				   ((goffset)pop3_session->cur_total_recv_bytes));
+			progress_dialog_list_set_status(inc_dialog->dialog,
+							inc_session->row, buf);
+		}
+		return;
+	}
+
 	cur_total = inc_session->cur_total_bytes;
 	total = pop3_session->total_bytes;
 	if (pop3_session->state == POP3_RETR ||
@@ -1084,7 +1593,7 @@ static void inc_progress_dialog_set_progress(IncProgressDialog *inc_dialog,
 			   to_human_readable
 			   ((goffset)pop3_session->cur_total_recv_bytes));
 		progress_dialog_list_set_status(inc_dialog->dialog,
-						inc_dialog->cur_row,
+						inc_session->row,
 						buf);
 	}
 }
@@ -1221,7 +1730,8 @@ static gint inc_drop_message(Pop3Session *session, const gchar *file)
 	return 0;
 }
 
-static void inc_put_error(IncState istate, Pop3Session *session)
+static void inc_put_error(IncState istate, Pop3Session *session,
+			  IncProgressDialog *inc_dialog)
 {
 	gchar *log_msg = NULL;
 	gchar *err_msg = NULL;
@@ -1315,10 +1825,24 @@ static void inc_put_error(IncState istate, Pop3Session *session)
 		else
 			log_warning(LOG_PROTOCOL, "%s\n", log_msg);
 	}
-	if (!prefs_common.show_recv_err_dialog && fatal_error)
-		mainwindow_show_error();
+	if (fatal_error || log_msg)
+		mainwindow_show_error();	/* red error indicator, never blocks */
 
-	if (err_msg) {
+	if (inc_dialog != NULL) {
+		/* never open a modal panel while retrieving: it would stop
+		 * every other account until somebody clicks it */
+		const gchar *text = err_msg ? err_msg : log_msg;
+
+		if (text) {
+			gchar *line = g_strdup_printf("%s: %s",
+				session->ac_prefs->account_name, text);
+			if (!inc_dialog->errors)
+				inc_dialog->errors = g_string_new(NULL);
+			g_string_append_printf(inc_dialog->errors, "%s\n", line);
+			g_free(line);
+		}
+		g_free(err_msg);
+	} else if (err_msg) {
 		alertpanel_error_log("%s", err_msg);
 		g_free(err_msg);
 	}
@@ -1326,18 +1850,23 @@ static void inc_put_error(IncState istate, Pop3Session *session)
 
 static void inc_cancel(IncProgressDialog *dialog)
 {
-	IncSession *session;
+	GList *cur;
 
 	cm_return_if_fail(dialog != NULL);
 
-	if (dialog->queue_list == NULL) {
+	if (dialog->queue_list == NULL && dialog->active_list == NULL &&
+	    dialog->sched_tag == 0) {
 		inc_progress_dialog_destroy(dialog);
 		return;
 	}
 
-	session = dialog->queue_list->data;
+	if (dialog->cancelled)
+		return;
+	dialog->cancelled = TRUE;
 
-	session->inc_state = INC_CANCEL;
+	/* running sessions are stopped by the scheduler, waiting ones dropped */
+	for (cur = dialog->active_list; cur != NULL; cur = cur->next)
+		((IncSession *)cur->data)->inc_state = INC_CANCEL;
 
 	log_message(LOG_PROTOCOL, _("Incorporation cancelled\n"));
 }
@@ -1349,10 +1878,27 @@ gboolean inc_is_active(void)
 
 void inc_cancel_all(void)
 {
+	GList *cur, *next;
+
+	/* inc_cancel() may destroy a finished dialog and unlink it */
+	for (cur = inc_dialog_list; cur != NULL; cur = next) {
+		next = cur->next;
+		inc_cancel((IncProgressDialog *)cur->data);
+	}
+}
+
+/* TRUE while any retrieval is still running (not just a finished dialog
+ * left open) */
+gboolean inc_is_running(void)
+{
 	GList *cur;
 
-	for (cur = inc_dialog_list; cur != NULL; cur = cur->next)
-		inc_cancel((IncProgressDialog *)cur->data);
+	for (cur = inc_dialog_list; cur != NULL; cur = cur->next) {
+		IncProgressDialog *d = cur->data;
+		if (d->sched_tag != 0 || d->active_list != NULL || d->queue_list != NULL)
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static void inc_showlog_cb(GtkWidget *widget, gpointer data)
@@ -1372,7 +1918,8 @@ static gint inc_dialog_delete_cb(GtkWidget *widget, GdkEventAny *event,
 {
 	IncProgressDialog *dialog = (IncProgressDialog *)data;
 
-	if (dialog->queue_list == NULL)
+	if (dialog->queue_list == NULL && dialog->active_list == NULL &&
+	    dialog->sched_tag == 0)
 		inc_progress_dialog_destroy(dialog);
 
 	return TRUE;
@@ -1549,6 +2096,12 @@ static gint inc_autocheck_func(gpointer data)
 	if (inc_lock_count) {
 		debug_print("global inc: autocheck is locked.\n");
 		inc_autocheck_timer_set_interval(1000);
+		return FALSE;
+	}
+
+	if (inc_is_running()) {
+		debug_print("global inc: previous check still running, skipping\n");
+		inc_autocheck_timer_set();
 		return FALSE;
 	}
 

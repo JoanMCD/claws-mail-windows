@@ -41,6 +41,12 @@
 static gint session_connect_cb		(SockInfo	*sock,
 					 gpointer	 data);
 static gint session_close		(Session	*session);
+static gint session_connect_finish	(Session	*session);
+#ifdef USE_GNUTLS
+static void session_tls_done_cb		(SockInfo	*sock,
+					 gboolean	 success,
+					 gpointer	 data);
+#endif
 
 static gboolean session_timeout_cb	(gpointer	 data);
 
@@ -130,7 +136,8 @@ gint session_connect(Session *session, const gchar *server, gushort port)
 		port = session->proxy_info->proxy_port;
 	}
 
-#ifdef G_OS_UNIX
+	/* asynchronous on all platforms; on Windows name resolution and the
+	 * connect run in a worker thread (see socket.c) */
 	session->conn_id = sock_connect_async(server, port, session_connect_cb,
 					      session);
 	if (session->conn_id < 0) {
@@ -142,21 +149,6 @@ gint session_connect(Session *session, const gchar *server, gushort port)
 	}
 
 	return 0;
-#else
-	SockInfo *sock;
-
-	sock = sock_connect(server, port);
-	if (sock == NULL) {
-		g_warning("can't connect to server");
-		session_close(session);
-		if (session->connect_finished)
-			session->connect_finished(session, FALSE);
-		return -1;
-	}
-	sock->is_smtp = session->is_smtp;
-
-	return session_connect_cb(sock, session);
-#endif
 }
 
 static gint session_connect_cb(SockInfo *sock, gpointer data)
@@ -196,7 +188,11 @@ static gint session_connect_cb(SockInfo *sock, gpointer data)
 
 	if (session->ssl_type == SSL_TUNNEL) {
 		sock_set_nonblocking_mode(sock, FALSE);
-		if (!ssl_init_socket(sock)) {
+		/* handshake runs in a worker thread; session_tls_done_cb()
+		 * continues the connect from the main loop */
+		session->tls_handshake = ssl_init_socket_async(sock,
+						session_tls_done_cb, session);
+		if (session->tls_handshake == NULL) {
 			g_warning("can't initialize TLS");
 			log_error(LOG_PROTOCOL, _("TLS handshake failed\n"));
 			session->state = SESSION_ERROR;
@@ -204,8 +200,35 @@ static gint session_connect_cb(SockInfo *sock, gpointer data)
 				session->connect_finished(session, FALSE);
 			return -1;
 		}
+		return 0;
 	}
 #endif
+
+	return session_connect_finish(session);
+}
+
+#ifdef USE_GNUTLS
+static void session_tls_done_cb(SockInfo *sock, gboolean success, gpointer data)
+{
+	Session *session = SESSION(data);
+
+	session->tls_handshake = NULL;
+
+	if (!success) {
+		g_warning("can't initialize TLS");
+		log_error(LOG_PROTOCOL, _("TLS handshake failed\n"));
+		session->state = SESSION_ERROR;
+		if (session->connect_finished)
+			session->connect_finished(session, FALSE);
+		return;
+	}
+	session_connect_finish(session);
+}
+#endif
+
+static gint session_connect_finish(Session *session)
+{
+	SockInfo *sock = session->sock;
 
 	/* we could have gotten a timeout while waiting for user input in 
 	 * an SSL certificate dialog */
@@ -372,11 +395,20 @@ static gint session_close(Session *session)
 {
 	cm_return_val_if_fail(session != NULL, -1);
 
-#ifdef G_OS_UNIX
 	if (session->conn_id > 0) {
 		sock_connect_async_cancel(session->conn_id);
 		session->conn_id = 0;
 		debug_print("session (%p): connection cancelled\n", session);
+	}
+
+#ifdef USE_GNUTLS
+	if (session->tls_handshake) {
+		/* the handshake object now owns and closes the socket */
+		ssl_init_socket_async_cancel(session->tls_handshake);
+		session->tls_handshake = NULL;
+		session->sock = NULL;
+		session->state = SESSION_DISCONNECTED;
+		debug_print("session (%p): TLS handshake cancelled\n", session);
 	}
 #endif
 
@@ -411,12 +443,16 @@ gint session_start_tls(Session *session)
 	if (nb_mode)
 		sock_set_nonblocking_mode(session->sock, FALSE);
 
+	session->sync_tls_busy = TRUE;
 	if (!ssl_init_socket(session->sock)) {
+		session->sync_tls_busy = FALSE;
 		g_warning("couldn't start STARTTLS session");
 		if (nb_mode)
 			sock_set_nonblocking_mode(session->sock, session->nonblocking);
 		return -1;
 	}
+
+	session->sync_tls_busy = FALSE;
 
 	if (0 < session->read_buf_len) {
 		g_warning("protocol violation: suffix data after STARTTLS detected");
